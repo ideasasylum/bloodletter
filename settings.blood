@@ -1,0 +1,67 @@
+/// A site's `bloodletter.yml`.
+namespace bloodletter.settings
+
+pub struct Collection {
+    pub name: str
+    /// Empty when its pages are only used by templates.
+    pub permalink: str
+    pub layout: str
+}
+
+pub struct Settings {
+    pub matter: bloodletter.front.Matter
+    pub url: str
+    pub host: str
+    pub title: str
+    pub description: str
+    pub locale: str
+    pub twitter: str
+    pub image: Option<str>
+    pub collections: Vec<Collection>
+    /// The collection in `feed.xml`, or empty for no feed.
+    pub feed: str
+    pub feed_limit: u64
+    pub generator_url: str
+    pub assets: Assets
+}
+
+pub struct Assets {
+    /// A JSON file from asset names to built file names, or empty.
+    pub manifest: str
+    pub url: str
+    /// Commands for `serve`, which may be empty.
+    pub build: str
+    pub watch: str
+    /// A file `serve` rewrites after a change, so that Tailwind looks again.
+    pub touch: str
+}
+
+const FILE: str = "bloodletter.yml"
+
+pub fn load(root: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, yaml.Error, bloodletter.site.Problem } {
+    let m = bloodletter.front.read(std.sys.Fs.read_text("$root/$FILE")?)?
+    let url = m.text("url") ?? fail bloodletter.site.Problem { what: "$FILE needs a url" }
+    if url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let collections: Vec<Collection> = []
+    for name in m.keys(["collections"]) {
+        let permalink = m.at(["collections", name.clone(), "permalink"]) ?? ""
+        bloodletter.site.check_permalink(permalink)?
+        collections.push(Collection { name: name.clone(), permalink: permalink, layout: m.at(["collections", name.clone(), "layout"]) ?? "" })
+    }
+    let feed = m.at(["feed", "collection"]) ?? ""
+    if !feed.is_empty() && !m.keys(["collections"]).contains(feed) { fail bloodletter.site.Problem { what: "the feed uses $feed, which is not a collection in $FILE" } }
+    let limit = m.at(["feed", "limit"]) ?? "10"
+    Settings {
+        host: url.replace("https://", "").replace("http://", ""), url: url,
+        title: m.text("title") ?? "", description: m.text("description") ?? "",
+        locale: m.text("locale") ?? "en_US", twitter: m.at(["twitter", "username"]) ?? "",
+        image: m.at(["defaults", "image"]), collections: collections, feed: feed,
+        feed_limit: std.num.parse_u64(limit) ?? fail bloodletter.site.Problem { what: "the feed limit in $FILE is not a number" },
+        generator_url: m.at(["feed", "generator_url"]) ?? "",
+        assets: Assets {
+            manifest: m.at(["assets", "manifest"]) ?? "", url: m.at(["assets", "url"]) ?? "/",
+            build: m.at(["assets", "build"]) ?? "", watch: m.at(["assets", "watch"]) ?? "", touch: m.at(["assets", "touch"]) ?? "",
+        },
+        matter: m,
+    }
+}

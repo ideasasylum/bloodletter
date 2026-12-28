@@ -1,0 +1,80 @@
+/// Saves a site's webmentions from webmention.io. If any request fails the
+/// saved copy is kept, so a network problem never breaks a build. curl makes
+/// the requests because Blood's TLS has not been audited.
+namespace webmentions
+
+const PER_PAGE: u64 = 200
+
+/// Reads the token from the environment and passes the URL on stdin, which keeps
+/// the token out of the process list.
+const SCRIPT: str = "printf 'url = \"https://webmention.io/api/mentions.jf2?domain=%s&token=%s&per-page=%s&page=%s\"\\n' \"$$1\" \"$$WEBMENTION_IO_TOKEN\" \"$$2\" \"$$3\" | curl -fsS --proto =https --connect-timeout 5 --max-time 15 --user-agent bl-webmentions --config -"
+
+fn request(host: str, page: u64) -> Option<std.json.Value> needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", SCRIPT, "webmentions", host.clone(), "$PER_PAGE", "$page"]
+    let done = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+    if done.status is .Code { code: 0 } {} else { return .None }
+    try { .Some(std.json.Value.parse(done.stdout)?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn received(mention: std.json.Value) -> str {
+    if mention.get_view("wm-received") is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+/// Every mention, newest first, or nothing if any request failed.
+fn all(host: str) -> Option<Vec<(str, str)>> needs { std.sys.Process } {
+    let found: Vec<(str, str)> = []
+    let page: u64 = 0
+    while true {
+        let feed = request(host, page) ?? return .None
+        let .Some(children) = feed.get_view("children") else { return .None }
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(m) { found.push((received(m), m.encode())) }
+        }
+        if children.len() < PER_PAGE { break }
+        page += 1
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    .Some(found)
+}
+
+fn is_host(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) && s.byte(i) != '.' && s.byte(i) != '-' { return false }
+    }
+    !s.is_empty()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 2 || !is_host(args[0]) {
+        std.sys.Stdio.eprintln("usage: bl-webmentions HOST FILE")
+        return 2
+    }
+    if (std.os.env("WEBMENTION_IO_TOKEN") ?? "").is_empty() {
+        std.sys.Stdio.eprintln("bl-webmentions: WEBMENTION_IO_TOKEN is not set; keeping the saved copy")
+        return 0
+    }
+    let .Some(found) = all(args[0]) else {
+        std.sys.Stdio.eprintln("bl-webmentions: could not reach webmention.io; keeping the saved copy")
+        return 0
+    }
+    let items: Vec<str> = []
+    for (_, mention) in found { items.push("    $mention") }
+    let list = if items.is_empty() { "[]" } else { "[\n${std.text.join(items, ",\n")}\n  ]" }
+    try {
+        std.sys.write_text(args[1], "{\n  \"type\": \"feed\",\n  \"name\": \"Webmentions\",\n  \"children\": $list\n}\n")?
+        std.sys.Stdio.write_out("saved ${found.len()} webmentions\n")?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bl-webmentions: cannot write $path")
+            1
+        }
+    }
+}
+
+test "only a plain host name goes into the request" {
+    assert is_host("blog.example.com")
+    assert !is_host("example.com\" --output x")
+}

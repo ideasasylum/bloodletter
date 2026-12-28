@@ -1,0 +1,56 @@
+namespace bloodletter.seo
+
+/// Titles and descriptions are Markdown, reduced to plain escaped text.
+fn plain(s: str) -> str fails { bloodletter.md.Unsupported } {
+    bloodletter.text.escape_once(bloodletter.text.squish(bloodletter.text.strip_tags(bloodletter.md.render(s)?)))
+}
+
+fn absolute(s: bloodletter.settings.Settings, path: str) -> str {
+    if path.contains("://") { bloodletter.text.encode_url(path) } else { "${s.url}${bloodletter.text.encode_url(path)}" }
+}
+
+pub fn tags(s: bloodletter.settings.Settings, p: bloodletter.site.Page, title: str, url: str, pager: Option<bloodletter.view.Pager>) -> str
+    needs { std.sys.Clock }
+    fails { std.sys.IoError, bloodletter.md.Unsupported }
+{
+    let site = plain(s.title)?
+    let heading = plain(title)?
+    let description = plain(p.description ?? p.matter.text("excerpt") ?? s.description)?
+    let position = ""
+    let nearby = ""
+    if pager is .Some(at) {
+        if at.page > 1 { position = "Page ${at.page} of ${at.total_pages} for " }
+        if at.previous is .Some(path) { nearby.push("<link rel=\"prev\" href=\"${s.url}$path\" />\n") }
+        if at.next is .Some(path) { nearby.push("<link rel=\"next\" href=\"${s.url}$path\" />\n") }
+    }
+    let author = ""
+    let creator = ""
+    if p.matter.text("author") is .Some(name) {
+        author = "<meta name=\"author\" content=\"$name\" />\n"
+        creator = "<meta name=\"twitter:creator\" content=\"@$name\" />\n"
+    }
+    let og_image = ""
+    let twitter_image = ""
+    if p.image is .Some(path) {
+        let image = absolute(s, path)
+        og_image = "<meta property=\"og:image\" content=\"$image\" />\n"
+        twitter_image = "<meta property=\"twitter:image\" content=\"$image\" />\n"
+    }
+    let twitter_site = if s.twitter.is_empty() { "" } else { "<meta name=\"twitter:site\" content=\"@${s.twitter}\" />\n" }
+    """
+    <!-- Begin SEO tags -->
+    <title>$position$heading | $site</title>
+    <meta property="og:title" content="$heading" />
+    $author<meta property="og:locale" content="${s.locale}" />
+    <meta name="description" content="$description" />
+    <meta property="og:description" content="$description" />
+    <link rel="canonical" href="${s.url}$url" />
+    <meta property="og:url" content="${s.url}$url" />
+    <meta property="og:site_name" content="$site" />
+    $og_image<meta property="og:type" content="article" />
+    <meta property="article:published_time" content="${p.date.xmlschema()?}" />
+    $nearby<meta name="twitter:card" content="summary" />
+    $twitter_image<meta property="twitter:title" content="$heading" />
+    $twitter_site$creator<!-- End SEO tags -->
+    """
+}

@@ -1,0 +1,50 @@
+namespace bloodletter
+
+const USAGE: str = """
+usage: bloodletter serve SITE [PORT]
+       bloodletter build SITE OUT [TIME]
+       bloodletter markdown FILE
+"""
+
+fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodletter: $message")
+    1
+}
+
+fn run(args: Vec<str>) -> u8
+    needs { std.sys.Host }
+    fails { std.sys.IoError, std.Malformed, yaml.Error, bloodletter.md.Unsupported, bloodletter.site.Problem, http.RouteConflict }
+{
+    if args.len() == 2 && args[0] == "markdown" {
+        std.sys.Stdio.write_out(bloodletter.md.render(std.sys.Fs.read_text(args[1])?)?)?
+        return 0
+    }
+    if (args.len() == 3 || args.len() == 4) && args[0] == "build" {
+        let now = if args.len() == 4 { bloodletter.dates.parse(args[3])? } else { bloodletter.dates.in_local(std.sys.Clock.wall())? }
+        match bloodletter.build.attempt(args[1], args[2], now, false) {
+            .Ok(count) => std.sys.Stdio.write_out("built $count pages in ${args[2]}\n")?
+            .Err(message) => return report(message)
+        }
+        return 0
+    }
+    if (args.len() == 2 || args.len() == 3) && args[0] == "serve" {
+        let port = if args.len() == 3 { std.num.parse_u16(args[2]) ?? 0 } else { 4000 }
+        if port == 0 { return report("${args[2]} is not a port") }
+        return bloodletter.serve.run(args[1], port)?
+    }
+    std.sys.Stdio.eprintln(USAGE.trim_end())
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        run(std.os.args())?
+    } catch {
+        std.sys.IoError { path, .. } => report("cannot read or write $path")
+        std.Malformed { .. } => report("a date or file is malformed")
+        yaml.Error { msg, line, .. } => report("bloodletter.yml line $line: $msg")
+        bloodletter.md.Unsupported { what } => report("$what is not supported")
+        bloodletter.site.Problem { what } => report(what)
+        _ => report("the preview server could not start")
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "contributions"
+    version: "0.1.0"
+    entry: "contributions.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+}

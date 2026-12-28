@@ -1,0 +1,329 @@
+/// Markdown to HTML, matching what kramdown produces for part of its syntax.
+/// Anything else fails with `Unsupported` so a post can't render wrongly
+/// without notice.
+namespace bloodletter.md
+
+pub struct Unsupported {
+    pub what: str
+}
+
+@derive(Copy, Eq)
+enum Kind { Root, Blank, Eob, Text, Entity, Raw, P, Header, Quote, Code, Rule, Ul, Ol, Li, Html, Comment, CodeSpan, Em, Strong, Link, Image, Break, Footnote }
+
+struct Node {
+    kind: Kind
+    text: str = ""
+    attrs: Vec<(str, str)> = []
+    children: Vec<Node> = []
+    level: u64 = 0
+    lang: str = ""
+    /// A paragraph written without its `<p>`.
+    transparent: bool = false
+    /// Inline, for HTML elements and comments.
+    span: bool = false
+    closed: bool = false
+}
+
+struct LinkDef {
+    url: str
+    title: Option<str>
+}
+
+struct Doc {
+    links: Map<str, LinkDef>
+    notes: Map<str, Vec<Node>>
+    ids: Map<str, u64>
+    /// The kinds of the spans being read, outermost first.
+    stack: Vec<Kind>
+}
+
+struct Writer {
+    /// Footnotes in the order they are first used, and how often each is reused.
+    used: Vec<(str, u64)>
+}
+
+fn Doc.new() -> Doc {
+    Doc { links: Map.new(), notes: Map.new(), ids: Map.new(), stack: [] }
+}
+
+fn Doc.within(d: Doc, kind: Kind) -> bool {
+    for k in d.stack {
+        if k == kind { return true }
+    }
+    false
+}
+
+/// Escapes text but keeps entity references. Attributes also escape quotes.
+fn escape_refs(s: str, attribute: bool) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let entity = match s.byte(i) {
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => if attribute { "&quot;" } else { "" }
+            '&' => if is_reference(s, i) { "" } else { "&amp;" }
+            _ => ""
+        }
+        if !entity.is_empty() {
+            out.push(s[from..i])
+            out.push(entity)
+            from = i + 1
+        }
+    }
+    out.push(s[from..])
+    out
+}
+
+fn is_reference(s: str, at: u64) -> bool {
+    let i = at + 1
+    if byte_or(s, i, ' ') == '#' {
+        i += 1
+        let hex = byte_or(s, i, ' ') == 'x'
+        if hex { i += 1 }
+        let from = i
+        while std.text.is_ascii_digit(byte_or(s, i, ' ')) || (hex && std.text.is_ascii_hexdigit(byte_or(s, i, ' '))) { i += 1 }
+        return i > from && byte_or(s, i, ' ') == ';'
+    }
+    let end = skip_name(s, i)
+    end > i && byte_or(s, end, ' ') == ';'
+}
+
+fn escape_code(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+fn plain_text(nodes: Vec<Node>, mut out: str) {
+    for n in nodes {
+        match n.kind {
+            .Text => out.push(n.text)
+            .CodeSpan => out.push(n.text)
+            .Entity => if !n.text.starts_with("&") { out.push(n.text) }
+            _ => plain_text(n.children, mut out)
+        }
+    }
+}
+
+/// Accents and emoji variation selectors, which count as part of a word.
+fn is_mark(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36f) || (c >= 0xfe00 && c <= 0xfe0f)
+}
+
+fn header_id(mut d: Doc, children: Vec<Node>) -> str {
+    let text = ""
+    plain_text(children, mut text)
+    let id = ""
+    for c in text.lower().chars() {
+        if c == ' ' || c == '\t' { id.push("-") } else if c == '-' || c == '_' || std.text.is_alphanumeric(c) || is_mark(c) { id.push_scalar(c) }
+    }
+    let seen = d.ids.get(id) ?? 0
+    d.ids.insert(id.clone(), seen + 1)
+    if seen > 0 { "$id-$seen" } else { id }
+}
+
+/// Reads the spans inside blocks, once every link and footnote is known.
+fn resolve(mut d: Doc, move nodes: Vec<Node>) -> Vec<Node> fails { Unsupported } {
+    let out: Vec<Node> = []
+    for n in move nodes {
+        if n.kind == .Eob || (n.kind == .Blank && !out.is_empty() && out[out.len() - 1].kind == .Blank) { continue }
+        if n.kind == .P || n.kind == .Header {
+            let at: u64 = 0
+            let kids: Vec<Node> = []
+            let _ = parse_spans(mut d, n.text, mut at, n.kind, .Full, .Never, mut kids)?
+            if n.kind == .Header { n.attrs.push(("id", header_id(mut d, kids))) }
+            n.children = kids
+        } else if n.kind == .Quote || n.kind == .Ul || n.kind == .Ol || n.kind == .Li {
+            n.children = resolve(mut d, std.mem.replace(mut n.children, []))?
+        }
+        out.push(n)
+    }
+    out
+}
+
+fn attributes(attrs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (key, value) in attrs {
+        if key == "id" && value.trim().is_empty() { continue }
+        out.push(" $key=\"${escape_refs(value, true)}\"")
+    }
+    out
+}
+
+fn Writer.all(mut w: Writer, nodes: Vec<Node>, indent: u64, raw: bool, mut out: str) fails { Unsupported } {
+    for n in nodes { w.node(n, indent, raw, mut out)? }
+}
+
+fn Writer.wrapped(mut w: Writer, tag: str, n: Node, indent: u64, mut out: str) fails { Unsupported } {
+    let pad = " ".repeat(indent)
+    out.push("$pad<$tag${attributes(n.attrs)}>\n")
+    w.all(n.children, indent + 2, false, mut out)?
+    out.push("$pad</$tag>\n")
+}
+
+fn Writer.inline(mut w: Writer, tag: str, n: Node, mut out: str) fails { Unsupported } {
+    out.push("<$tag${attributes(n.attrs)}>")
+    w.all(n.children, 0, false, mut out)?
+    out.push("</$tag>")
+}
+
+fn Writer.item(mut w: Writer, n: Node, indent: u64, mut out: str) fails { Unsupported } {
+    let pad = " ".repeat(indent)
+    let inner = ""
+    w.all(n.children, indent + 2, false, mut inner)?
+    let tight = n.children.is_empty() || (n.children[0].kind == .P && n.children[0].transparent)
+    out.push("$pad<li${attributes(n.attrs)}>")
+    if !tight { out.push("\n") }
+    out.push(inner)
+    if !tight || inner.ends_with("\n") { out.push(pad) }
+    out.push("</li>\n")
+}
+
+fn Writer.element(mut w: Writer, n: Node, indent: u64, raw: bool, mut out: str) fails { Unsupported } {
+    let inner = ""
+    w.all(n.children, 0, !n.span, mut inner)?
+    let block = !n.span && !raw
+    if block { out.push(" ".repeat(indent)) }
+    out.push("<${n.text}${attributes(n.attrs)}")
+    if (!n.span && n.closed) || (inner.is_empty() && listed(VOID_TAGS, n.text)) {
+        out.push(" />")
+    } else {
+        out.push(">$inner</${n.text}>")
+    }
+    if block { out.push("\n") }
+}
+
+fn Writer.footnote_mark(mut w: Writer, name: str, mut out: str) {
+    let number = w.used.len() + 1
+    let repeat = ""
+    for i in 0..w.used.len() {
+        if w.used[i].0 == name {
+            w.used[i].1 += 1
+            number = i + 1
+            repeat = ":${w.used[i].1}"
+        }
+    }
+    if repeat.is_empty() { w.used.push((name.clone(), 0)) }
+    out.push("<sup id=\"fnref:$name$repeat\"><a href=\"#fn:$name\" class=\"footnote\" rel=\"footnote\" role=\"doc-noteref\">$number</a></sup>")
+}
+
+fn Writer.node(mut w: Writer, n: Node, indent: u64, raw: bool, mut out: str) fails { Unsupported } {
+    let pad = " ".repeat(indent)
+    match n.kind {
+        .Root | .Eob => {}
+        .Blank => out.push("\n")
+        .Text => out.push(escape_refs(n.text, false))
+        .Entity | .Raw => out.push(n.text)
+        .P => {
+            if n.transparent { return w.all(n.children, indent, false, mut out)? }
+            out.push(pad)
+            w.inline("p", n, mut out)?
+            out.push("\n")
+        }
+        .Header => {
+            out.push(pad)
+            w.inline("h${n.level}", n, mut out)?
+            out.push("\n")
+        }
+        .Quote => w.wrapped("blockquote", n, indent, mut out)?
+        .Ul => w.wrapped("ul", n, indent, mut out)?
+        .Ol => w.wrapped("ol", n, indent, mut out)?
+        .Li => w.item(n, indent, mut out)?
+        .Rule => out.push("$pad<hr />\n")
+        .Code => {
+            let class = if n.lang.is_empty() { "" } else { "language-${n.lang} " }
+            let code = bloodletter.code.highlight(n.lang, n.text)?
+            out.push("$pad<div class=\"${class}highlighter-rouge\"><div class=\"highlight\"><pre class=\"highlight\"><code>$code</code></pre></div>$pad</div>\n")
+        }
+        .CodeSpan => out.push("<code class=\"highlighter-rouge\">${escape_code(n.text)}</code>")
+        .Html => w.element(n, indent, raw, mut out)?
+        .Comment => {
+            let block = !n.span && !raw
+            if block { out.push(pad) }
+            out.push(n.text)
+            if block { out.push("\n") }
+        }
+        .Em => w.inline("em", n, mut out)?
+        .Strong => w.inline("strong", n, mut out)?
+        .Link => w.inline("a", n, mut out)?
+        .Image => out.push("<img${attributes(n.attrs)} />")
+        .Break => out.push("<br />")
+        .Footnote => w.footnote_mark(n.text, mut out)
+    }
+}
+
+fn Writer.footnotes(mut w: Writer, notes: Map<str, Vec<Node>>, mut out: str) fails { Unsupported } {
+    if w.used.is_empty() { return }
+    out.push("<div class=\"footnotes\" role=\"doc-endnotes\">\n  <ol>\n")
+    let i: u64 = 0
+    while i < w.used.len() {
+        let name = w.used[i].0.clone()
+        let li = Node { kind: .Li, attrs: [("id", "fn:$name")], children: notes.get(name) ?? [] }
+        let last = li.children.len()
+        let inside = last > 0 && li.children[last - 1].kind == .P
+        if !inside { li.children.push(Node { kind: .P }) }
+        let p = li.children.len() - 1
+        let nbsp = if inside { "\u{a0}" } else { "" }
+        li.children[p].children.push(Node { kind: .Raw, text: "$nbsp<a href=\"#fnref:$name\" class=\"reversefootnote\" role=\"doc-backlink\">&#8617;</a>" })
+        for r in 1..=w.used[i].1 {
+            li.children[p].children.push(Node { kind: .Raw, text: "\u{a0}<a href=\"#fnref:$name:$r\" class=\"reversefootnote\" role=\"doc-backlink\">&#8617;<sup>${r + 1}</sup></a>" })
+        }
+        w.item(li, 4, mut out)?
+        i += 1
+    }
+    out.push("  </ol>\n</div>\n")
+}
+
+pub fn render(source: str) -> str fails { Unsupported } {
+    let text = source.replace("\r\n", "\n")
+    if !text.ends_with("\n") { text.push("\n") }
+    let d = Doc.new()
+    let blocks: Vec<Node> = []
+    parse_blocks(mut d, text, mut blocks)?
+    let root = resolve(mut d, blocks)?
+    let notes: Map<str, Vec<Node>> = Map.new()
+    for name in d.notes.keys() {
+        let note = resolve(mut d, d.notes.get(name) ?? [])?
+        notes.insert(name.clone(), note)
+    }
+    let w = Writer { used: [] }
+    let out = ""
+    w.all(root, 0, false, mut out)?
+    w.footnotes(notes, mut out)?
+    out
+}
+
+/// Text inside an HTML block, which only has stray `<`, `>` and `&` escaped.
+pub fn escape_text(s: str) -> str {
+    escape_refs(s, false)
+}
+
+/// Smart quotes, dashes and ellipses only.
+pub fn smarten(source: str) -> str fails { Unsupported } {
+    let d = Doc.new()
+    let nodes: Vec<Node> = []
+    let at: u64 = 0
+    let _ = parse_spans(mut d, source, mut at, .Root, .Smart, .Never, mut nodes)?
+    let w = Writer { used: [] }
+    let out = ""
+    w.all(nodes, 0, false, mut out)?
+    out
+}
+
+test "paragraphs, emphasis and smart quotes" {
+    assert render("It's *\"fine\"* -- really\n")? == "<p>It’s <em>“fine”</em> – really</p>\n"
+    assert render("snake_case_name and __bold__")? == "<p>snake_case_name and <strong>bold</strong></p>\n"
+}
+
+test "headings get unique ids" {
+    assert render("## What's new?\n\n## What's new?\n")? == "<h2 id=\"whats-new\">What’s new?</h2>\n\n<h2 id=\"whats-new-1\">What’s new?</h2>\n"
+}
+
+test "lists are tight unless items are separated" {
+    assert render("- a\n- b\n")? == "<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>\n"
+    assert render("- a\n\n- b\n")? == "<ul>\n  <li>\n    <p>a</p>\n  </li>\n  <li>\n    <p>b</p>\n  </li>\n</ul>\n"
+}
+
+test "unported syntax is refused" {
+    let refused = try { render("text\n{: .note}\n")?; false } catch { Unsupported { .. } => true }
+    assert refused
+}

@@ -1,0 +1,4 @@
+- name: Soups
+  url: /
+- name: Making stock
+  url: /guides/stock/

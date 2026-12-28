@@ -1,0 +1,619 @@
+/// The template language: `{{ value | filter }}`, `{% if %}`, `{% for %}`,
+/// `{% include %}` and `{# comments #}`. A small part of Jinja, and strict: an
+/// unknown name, field, filter or partial stops the build.
+namespace bloodletter.template
+
+pub struct Bad {
+    pub file: str
+    pub line: u64
+    pub what: str
+}
+
+enum Expr {
+    Literal(bloodletter.data.Value)
+    Path(Vec<str>)
+    Not(Box<Expr>)
+    Pair { op: str, left: Box<Expr>, right: Box<Expr> }
+    Filter { name: str, input: Box<Expr>, args: Vec<Expr> }
+}
+
+struct Arm {
+    when: Expr
+    body: Vec<Node>
+}
+
+enum Node {
+    Text(str)
+    Put { value: Expr, raw: bool, line: u64 }
+    If { arms: Vec<Arm>, otherwise: Vec<Node>, line: u64 }
+    For { name: str, list: Expr, body: Vec<Node>, line: u64 }
+    Include { name: str, args: Vec<(str, Expr)>, line: u64 }
+}
+
+pub struct Template {
+    pub file: str
+    /// The layout this one goes inside, or empty.
+    pub layout: str
+    priv nodes: Vec<Node>
+}
+
+pub struct Set {
+    pub layouts: Map<str, Template>
+    pub partials: Map<str, Template>
+}
+
+@derive(Copy, Eq)
+enum PieceKind { Text, Put, Tag }
+
+struct Piece {
+    kind: PieceKind
+    text: str
+    line: u64
+}
+
+@derive(Copy, Eq)
+enum TokenKind { Name, Text, Number, Mark, End }
+
+struct Token {
+    kind: TokenKind
+    text: str
+}
+
+const FILTERS: [(str, u64); 14] = [
+    ("asset", 0), ("by_year", 0), ("date", 1), ("default", 1), ("drop", 1), ("first", 0), ("first_paragraph", 0),
+    ("join", 1), ("json", 0), ("number", 0), ("raw", 0), ("size", 0), ("slug", 0), ("take", 1),
+]
+
+fn newlines(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' { n += 1 }
+    }
+    n
+}
+
+fn is_blank(s: str) -> bool { s.trim().is_empty() }
+
+/// Splits a template at its tags. A line holding only a `{% %}` or `{# #}` tag
+/// leaves nothing behind.
+fn pieces(file: str, source: str, first_line: u64) -> Vec<Piece> fails { Bad } {
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    let line = first_line
+    while at < source.len() {
+        let open = at
+        while open < source.len() {
+            open = source.find_from("{", open) ?? source.len()
+            if open + 1 < source.len() && "{%#".contains(source[open + 1..std.num.min(open + 2, source.len())]) { break }
+            open += 1
+        }
+        if open >= source.len() {
+            out.push(Piece { kind: .Text, text: source[at..].clone(), line: line })
+            break
+        }
+        let mark = source.byte(open + 1)
+        let close = if mark == '{' { "}}" } else if mark == '%' { "%}" } else { "#}" }
+        let tag_line = line + newlines(source[at..open])
+        let end = source.find_from(close, open + 2) ?? fail Bad { file: file.clone(), line: tag_line, what: "a tag is never closed with $close" }
+        let next = end + 2
+        let text = source[at..open].clone()
+        if mark != '{' {
+            let start = try { text.rfind("\n")? + 1 } catch { NotFound { .. } => 0 }
+            let from_line_start = text.contains("\n") || at == 0 || source.byte(at - 1) == '\n'
+            let stop = source.find_from("\n", next) ?? source.len()
+            if from_line_start && is_blank(text[start..]) && is_blank(source[next..stop]) {
+                text = text[0..start].clone()
+                next = std.num.min(stop + 1, source.len())
+            }
+        }
+        if !text.is_empty() { out.push(Piece { kind: .Text, text: text, line: line }) }
+        if mark != '#' {
+            out.push(Piece { kind: if mark == '{' { .Put } else { .Tag }, text: source[open + 2..end].trim(), line: tag_line })
+        }
+        line += newlines(source[at..next])
+        at = next
+    }
+    out
+}
+
+fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+struct Reader {
+    file: str
+    line: u64
+    tokens: Vec<Token>
+    at: u64
+}
+
+fn Reader.bad(r: Reader, what: str) -> Bad { Bad { file: r.file.clone(), line: r.line, what: what.clone() } }
+
+fn Reader.new(file: str, line: u64, s: str) -> Reader fails { Bad } {
+    let r = Reader { file: file.clone(), line: line, tokens: [], at: 0 }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let from = i
+        if std.text.is_ascii_space(b) {
+            i += 1
+        } else if b == '"' || b == '\'' {
+            i += 1
+            while i < s.len() && s.byte(i) != b { i += 1 }
+            if i == s.len() { fail r.bad("a quote is never closed") }
+            r.tokens.push(Token { kind: .Text, text: s[from + 1..i].clone() })
+            i += 1
+        } else if is_name_byte(b) {
+            while i < s.len() && is_name_byte(s.byte(i)) { i += 1 }
+            r.tokens.push(Token { kind: if std.text.is_ascii_digit(b) { .Number } else { .Name }, text: s[from..i].clone() })
+        } else {
+            i += if i + 1 < s.len() && s.byte(i + 1) == '=' && (b == '=' || b == '!') { 2 } else { 1 }
+            if !s.is_char_boundary(i) || !".,:|()=<>==!=".contains(s[from..i]) { fail r.bad("`$s` has a character that means nothing here") }
+            r.tokens.push(Token { kind: .Mark, text: s[from..i].clone() })
+        }
+    }
+    r
+}
+
+fn Reader.peek(r: Reader) -> Token {
+    if r.at < r.tokens.len() { r.tokens[r.at].clone() } else { Token { kind: .End, text: "the end of the tag" } }
+}
+
+fn Reader.next(mut r: Reader) -> Token {
+    let t = r.peek()
+    r.at += 1
+    t
+}
+
+fn Reader.takes(mut r: Reader, kind: TokenKind, text: str) -> bool {
+    let t = r.peek()
+    let found = t.kind == kind && t.text == text
+    if found { r.at += 1 }
+    found
+}
+
+fn Reader.name(mut r: Reader) -> str fails { Bad } {
+    let t = r.next()
+    if t.kind != .Name { fail r.bad("expected a name but found ${t.text}") }
+    t.text.clone()
+}
+
+fn Reader.finish(r: Reader) fails { Bad } {
+    let t = r.peek()
+    if t.kind != .End { fail r.bad("did not expect ${t.text}") }
+}
+
+fn Reader.either(mut r: Reader) -> Expr fails { Bad } {
+    let left = r.both()?
+    while r.takes(.Name, "or") { left = .Pair { op: "or", left: Box.new(left), right: Box.new(r.both()?) } }
+    left
+}
+
+fn Reader.both(mut r: Reader) -> Expr fails { Bad } {
+    let left = r.negated()?
+    while r.takes(.Name, "and") { left = .Pair { op: "and", left: Box.new(left), right: Box.new(r.negated()?) } }
+    left
+}
+
+fn Reader.negated(mut r: Reader) -> Expr fails { Bad } {
+    if r.takes(.Name, "not") { return .Not(Box.new(r.negated()?)) }
+    let left = r.filtered()?
+    for op in ["==", "!=", "<", ">"] {
+        if r.takes(.Mark, op) { return .Pair { op: op.clone(), left: Box.new(left), right: Box.new(r.filtered()?) } }
+    }
+    left
+}
+
+fn Reader.filtered(mut r: Reader) -> Expr fails { Bad } {
+    let value = r.single()?
+    while r.takes(.Mark, "|") {
+        let name = r.name()?
+        let args: Vec<Expr> = []
+        if r.takes(.Mark, ":") { args.push(r.single()?) }
+        let known = false
+        for (filter, takes) in FILTERS {
+            if filter == name {
+                known = true
+                if args.len() != takes { fail r.bad("the $name filter takes ${if takes == 0 { "no value" } else { "one value, as in `$name: value`" }}") }
+            }
+        }
+        if !known { fail r.bad("there is no filter called $name") }
+        value = .Filter { name: name, input: Box.new(value), args: args }
+    }
+    value
+}
+
+fn Reader.single(mut r: Reader) -> Expr fails { Bad } {
+    if r.takes(.Mark, "(") {
+        let inner = r.either()?
+        if !r.takes(.Mark, ")") { fail r.bad("a bracket is never closed") }
+        return inner
+    }
+    let t = r.next()
+    match t.kind {
+        .Text => .Literal(.Text(t.text.clone()))
+        .Number => .Literal(.Int(std.num.parse_i64(t.text) ?? fail r.bad("${t.text} is not a number")))
+        .Name => {
+            if t.text == "true" || t.text == "false" { return .Literal(.Bool(t.text == "true")) }
+            let path: Vec<str> = [t.text.clone()]
+            while r.takes(.Mark, ".") { path.push(r.name()?) }
+            .Path(path)
+        }
+        _ => fail r.bad("expected a value but found ${t.text}")
+    }
+}
+
+struct Parser {
+    file: str
+    pieces: Vec<Piece>
+    at: u64
+    /// The tag that ended the last block.
+    ended: str
+}
+
+/// Reads nodes until one of the `until` tags, which is left in `ended`.
+fn Parser.block(mut p: Parser, until: Vec<str>, opened: u64) -> Vec<Node> fails { Bad } {
+    let out: Vec<Node> = []
+    while p.at < p.pieces.len() {
+        let piece = p.pieces[p.at].clone()
+        p.at += 1
+        if piece.kind == .Text {
+            out.push(.Text(piece.text.clone()))
+            continue
+        }
+        let r = Reader.new(p.file, piece.line, piece.text)?
+        if piece.kind == .Put {
+            let value = r.either()?
+            r.finish()?
+            let raw = value is .Filter { name: "raw", .. }
+            out.push(.Put { value: value, raw: raw, line: piece.line })
+            continue
+        }
+        let tag = r.name()?
+        if until.contains(tag) {
+            p.ended = piece.text.clone()
+            return out
+        }
+        match tag {
+            "if" => out.push(p.condition(mut r, piece.line)?)
+            "for" => {
+                let name = r.name()?
+                if !r.takes(.Name, "in") { fail r.bad("expected `for name in list`") }
+                let list = r.either()?
+                r.finish()?
+                let body = p.block(["endfor"], piece.line)?
+                out.push(.For { name: name, list: list, body: body, line: piece.line })
+            }
+            "include" => {
+                let name = r.next()
+                if name.kind != .Text { fail r.bad("expected a partial's name in quotes") }
+                let args: Vec<(str, Expr)> = []
+                while r.peek().kind != .End {
+                    let key = r.name()?
+                    if !r.takes(.Mark, "=") { fail r.bad("expected `$key=value`") }
+                    args.push((key, r.filtered()?))
+                }
+                out.push(.Include { name: name.text.clone(), args: args, line: piece.line })
+            }
+            _ => fail r.bad("there is no tag called $tag${if until.is_empty() { "" } else { " (still looking for ${until[until.len() - 1]})" }}")
+        }
+    }
+    if !until.is_empty() { fail Bad { file: p.file.clone(), line: opened, what: "this block is missing its ${until[until.len() - 1]}" } }
+    out
+}
+
+fn Parser.condition(mut p: Parser, mut r: Reader, line: u64) -> Node fails { Bad } {
+    let arms: Vec<Arm> = []
+    let when = r.either()?
+    r.finish()?
+    while true {
+        let body = p.block(["elif", "else", "endif"], line)?
+        arms.push(Arm { when: when, body: body })
+        if p.ended == "endif" { return .If { arms: arms, otherwise: [], line: line } }
+        if p.ended == "else" { break }
+        let next = Reader.new(p.file, line, p.ended)?
+        let _ = next.next()
+        when = next.either()?
+        next.finish()?
+    }
+    let otherwise = p.block(["endif"], line)?
+    .If { arms: arms, otherwise: otherwise, line: line }
+}
+
+/// Reads a template, whose front matter may name the layout it goes inside.
+pub fn parse(file: str, text: str) -> Template fails { Bad, yaml.Error } {
+    let layout = ""
+    let body = text.clone()
+    let line: u64 = 1
+    if bloodletter.front.split(text)? is .Some(source) {
+        layout = source.matter.text("layout") ?? ""
+        body = source.body.clone()
+        line += newlines(text) - newlines(body)
+    }
+    let p = Parser { file: file.clone(), pieces: pieces(file, body, line)?, at: 0, ended: "" }
+    let nodes = p.block([], 1)?
+    Template { file: file.clone(), layout: layout, nodes: nodes }
+}
+
+fn check(s: Set, file: str, nodes: Vec<Node>) fails { Bad } {
+    for node in nodes {
+        match node {
+            .If { arms, otherwise, .. } => {
+                for arm in arms { check(s, file, arm.body)? }
+                check(s, file, otherwise)?
+            }
+            .For { body, .. } => check(s, file, body)?
+            .Include { name, line, .. } => {
+                if !s.partials.contains(name) { fail Bad { file: file.clone(), line: line, what: "there is no partial called $name" } }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Finds missing partials and layouts, even in templates no page uses.
+pub fn Set.check(s: Set) fails { Bad } {
+    for name in s.partials.keys() {
+        if s.partials.get_view(name) is .Some(t) { check(s, t.file, t.nodes)? }
+    }
+    for name in s.layouts.keys() {
+        if s.layouts.get_view(name) is .Some(t) {
+            check(s, t.file, t.nodes)?
+            if !t.layout.is_empty() && !s.layouts.contains(t.layout) { fail Bad { file: t.file.clone(), line: 1, what: "there is no layout called ${t.layout}" } }
+        }
+    }
+}
+
+const MAX_DEPTH: u64 = 20
+
+pub struct Run {
+    pub store: bloodletter.data.Store
+    /// Names and their values, innermost last.
+    pub scope: Vec<(str, bloodletter.data.Value)>
+    /// Asset names and the addresses they were built to.
+    pub assets: Map<str, str>
+    priv file: str
+    priv line: u64
+    priv depth: u64
+}
+
+pub fn Run.new(move store: bloodletter.data.Store, move assets: Map<str, str>) -> Run {
+    Run { store: store, scope: [], assets: assets, file: "", line: 0, depth: 0 }
+}
+
+fn Run.bad(r: Run, what: str) -> Bad { Bad { file: r.file.clone(), line: r.line, what: what.clone() } }
+
+fn Run.path(r: Run, path: Vec<str>) -> bloodletter.data.Value fails { Bad } {
+    let found: Option<bloodletter.data.Value> = .None
+    let i = r.scope.len()
+    while i > 0 {
+        i -= 1
+        if r.scope[i].0 == path[0] {
+            found = .Some(r.scope[i].1.clone())
+            break
+        }
+    }
+    let .Some(value) = found else { fail r.bad("there is nothing called ${path[0]} here") }
+    let owner = path[0].clone()
+    for n in 1..path.len() {
+        let next = match value {
+            .Record(at) => r.store.field(at, path[n]) ?? fail r.bad("$owner has no field called ${path[n]}; it has ${r.store.fields(at)}")
+            _ => fail r.bad("$owner is ${value.kind()}, so it has no field called ${path[n]}")
+        }
+        value = next
+        owner.push(".${path[n]}")
+    }
+    value
+}
+
+fn Run.expr(mut r: Run, e: Expr) -> bloodletter.data.Value needs { std.sys.Clock } fails { Bad, std.sys.IoError } {
+    match e {
+        .Literal(v) => v.clone()
+        .Path(path) => r.path(path)?
+        .Not(inner) => .Bool(!r.expr(inner.view())?.truthy())
+        .Pair { op, left, right } => {
+            let a = r.expr(left.view())?
+            if op == "and" { return if a.truthy() { r.expr(right.view())? } else { a } }
+            if op == "or" { return if a.truthy() { a } else { r.expr(right.view())? } }
+            let b = r.expr(right.view())?
+            if op == "==" { return .Bool(bloodletter.data.same(a, b)) }
+            if op == "!=" { return .Bool(!bloodletter.data.same(a, b)) }
+            let .Int(x) = a else { fail r.bad("$op compares numbers, but the left side is ${a.kind()}") }
+            let .Int(y) = b else { fail r.bad("$op compares numbers, but the right side is ${b.kind()}") }
+            .Bool(if op == "<" { x < y } else { x > y })
+        }
+        .Filter { name, input, args } => {
+            let value = r.expr(input.view())?
+            let arg: bloodletter.data.Value = if args.is_empty() { .Null } else { r.expr(args[0])? }
+            r.filter(name, value, arg)?
+        }
+    }
+}
+
+fn Run.items(r: Run, filter: str, v: bloodletter.data.Value) -> Vec<bloodletter.data.Value> fails { Bad } {
+    match v {
+        .List(items) => items.clone()
+        .Null => []
+        _ => fail r.bad("$filter needs a list, but this is ${v.kind()}")
+    }
+}
+
+fn Run.text(r: Run, filter: str, v: bloodletter.data.Value) -> str fails { Bad } {
+    match v {
+        .Text(t) => t.clone()
+        .Int(n) => "$n"
+        _ => fail r.bad("$filter needs text, but this is ${v.kind()}")
+    }
+}
+
+fn Run.filter(mut r: Run, name: str, v: bloodletter.data.Value, arg: bloodletter.data.Value) -> bloodletter.data.Value
+    needs { std.sys.Clock }
+    fails { Bad, std.sys.IoError }
+{
+    match name {
+        "default" => if v.truthy() { v.clone() } else { arg.clone() }
+        "json" => .Text(r.store.to_json(v))
+        "date" => {
+            let day = match v {
+                .Date(d) => d
+                .Text(t) => try { bloodletter.dates.parse(t)? } catch {
+                    std.Malformed { .. } => fail r.bad("$t is not a date")
+                    _ => ?
+                }
+                _ => fail r.bad("date needs a date, but this is ${v.kind()}")
+            }
+            .Text(day.format(r.text("date", arg)?))
+        }
+        "number" => {
+            let .Int(n) = v else { fail r.bad("number needs a number, but this is ${v.kind()}") }
+            if n < 0 { .Text("-${bloodletter.text.delimited((0 - n).to_u64())}") } else { .Text(bloodletter.text.delimited(n.to_u64())) }
+        }
+        "slug" => .Text(bloodletter.site.slugify(r.text(name, v)?))
+        "asset" => {
+            let asset = r.text(name, v)?
+            let .Some(url) = r.assets.get_view(asset) else { fail r.bad("there is no asset called $asset") }
+            .Text(url.to_owned())
+        }
+        "first_paragraph" => {
+            let html = r.text(name, v)?
+            let from = html.find("<p>") ?? return .Null
+            let to = html.find_from("</p>", from) ?? return .Null
+            .Text(html[from..to + 4].clone())
+        }
+        "join" => {
+            let parts: Vec<str> = []
+            for item in r.items(name, v)? { parts.push(r.text(name, item)?) }
+            .Text(std.text.join(parts, r.text(name, arg)?))
+        }
+        "size" => .Int(r.items(name, v)?.len().to_i64())
+        "first" => {
+            let items = r.items(name, v)?
+            if items.is_empty() { .Null } else { items[0].clone() }
+        }
+        "take" => .List(r.part(name, v, arg)?.0)
+        "drop" => .List(r.part(name, v, arg)?.1)
+        "by_year" => r.by_year(r.items(name, v)?)?
+        _ => v.clone()
+    }
+}
+
+/// A list split after its first `count` items.
+fn Run.part(r: Run, name: str, v: bloodletter.data.Value, count: bloodletter.data.Value) -> (Vec<bloodletter.data.Value>, Vec<bloodletter.data.Value>) fails { Bad } {
+    let .Int(n) = count else { fail r.bad("$name needs a number, but this is ${count.kind()}") }
+    let head: Vec<bloodletter.data.Value> = []
+    let tail: Vec<bloodletter.data.Value> = []
+    for item in r.items(name, v)? {
+        if head.len().to_i64() < n { head.push(item.clone()) } else { tail.push(item.clone()) }
+    }
+    (head, tail)
+}
+
+/// Runs of pages from the same year, each as a record with `year` and `items`.
+fn Run.by_year(mut r: Run, items: Vec<bloodletter.data.Value>) -> bloodletter.data.Value fails { Bad } {
+    let years: Vec<(str, Vec<bloodletter.data.Value>)> = []
+    for item in items {
+        let .Record(at) = item else { fail r.bad("by_year needs a list of pages") }
+        let .Some(.Date(date)) = r.store.field(at, "date") else { fail r.bad("by_year needs pages with dates") }
+        let year = date.format("%Y")
+        if years.is_empty() || years[years.len() - 1].0 != year { years.push((year, [])) }
+        let last = years.len() - 1
+        years[last].1.push(item.clone())
+    }
+    let out: Vec<bloodletter.data.Value> = []
+    for (year, pages) in years {
+        let record = bloodletter.data.Record.new()
+        record.set("year", .Text(year.clone()))
+        record.set("items", .List(pages.clone()))
+        out.push(r.store.add(record))
+    }
+    .List(out)
+}
+
+fn Run.put(r: Run, v: bloodletter.data.Value, raw: bool, mut out: str) fails { Bad } {
+    match v {
+        .Null => ()
+        .Text(t) => if raw { out.push(t) } else { out.push(bloodletter.text.escape_all(t)) }
+        .Int(n) => out.push("$n")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Date(_) => fail r.bad("a date needs a format, as in `| date: \"%Y-%m-%d\"`")
+        _ => fail r.bad("${v.kind()} can't be written into a page")
+    }
+}
+
+fn Run.nodes(mut r: Run, set: Set, nodes: Vec<Node>, mut out: str) needs { std.sys.Clock } fails { Bad, std.sys.IoError } {
+    for node in nodes {
+        match node {
+            .Text(t) => out.push(t)
+            .Put { value, raw, line } => {
+                r.line = line
+                let v = r.expr(value)?
+                r.put(v, raw, mut out)?
+            }
+            .If { arms, otherwise, line } => {
+                for arm in arms {
+                    r.line = line
+                    if r.expr(arm.when)?.truthy() {
+                        r.nodes(set, arm.body, mut out)?
+                        break
+                    }
+                } else {
+                    r.nodes(set, otherwise, mut out)?
+                }
+            }
+            .For { name, list, body, line } => {
+                r.line = line
+                let value = r.expr(list)?
+                let items = r.items("for", value)?
+                let outer = r.scope.len()
+                for i in 0..items.len() {
+                    let loop_record = bloodletter.data.Record.new()
+                    loop_record.set("index", .Int(i.to_i64() + 1))
+                    loop_record.set("first", .Bool(i == 0))
+                    loop_record.set("last", .Bool(i + 1 == items.len()))
+                    loop_record.set("length", .Int(items.len().to_i64()))
+                    r.scope.push(("loop", r.store.add(loop_record)))
+                    r.scope.push((name.clone(), items[i].clone()))
+                    r.nodes(set, body, mut out)?
+                    r.scope.truncate(outer)
+                }
+            }
+            .Include { name, args, line } => {
+                r.line = line
+                if r.depth == MAX_DEPTH { fail r.bad("partials include each other without end") }
+                let .Some(partial) = set.partials.get_view(name) else { fail r.bad("there is no partial called $name") }
+                let outer = r.scope.len()
+                let given: Vec<(str, bloodletter.data.Value)> = []
+                for (key, value) in args { given.push((key.clone(), r.expr(value)?)) }
+                for (key, value) in given { r.scope.push((key.clone(), value.clone())) }
+                let file = r.file.clone()
+                r.file = partial.file.clone()
+                r.depth += 1
+                r.nodes(set, partial.nodes, mut out)?
+                r.depth -= 1
+                r.file = file
+                r.scope.truncate(outer)
+            }
+        }
+    }
+}
+
+/// Puts `content` inside the named layout, then inside that layout's own.
+pub fn Run.page(mut r: Run, set: Set, layout: str, content: str) -> str needs { std.sys.Clock } fails { Bad, std.sys.IoError } {
+    let html = content.clone()
+    let name = layout.clone()
+    let kept = r.store.len()
+    let outer = r.scope.len()
+    let depth: u64 = 0
+    while !name.is_empty() {
+        let .Some(t) = set.layouts.get_view(name) else { fail r.bad("there is no layout called $name") }
+        if depth == MAX_DEPTH { fail Bad { file: t.file.clone(), line: 1, what: "layouts use each other without end" } }
+        depth += 1
+        r.file = t.file.clone()
+        r.scope.push(("content", .Text(html)))
+        let out = ""
+        r.nodes(set, t.nodes, mut out)?
+        r.scope.truncate(outer)
+        html = out
+        name = t.layout.clone()
+    }
+    r.store.reset(kept)
+    html
+}

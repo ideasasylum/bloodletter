@@ -1,0 +1,160 @@
+namespace bloodletter.front
+
+/// A front matter value. `Null` is a key written with no value, which hides a
+/// site default; a missing key does not.
+@derive(Eq)
+pub enum Value {
+    Missing
+    Null
+    Text { value: str }
+}
+
+pub struct Matter {
+    priv doc: yaml.Doc
+}
+
+pub struct Source {
+    pub matter: Matter
+    pub body: str
+}
+
+pub fn Matter.get(m: Matter, key: str) -> Value {
+    let .Some(root) = m.doc.root_id() else { return .Missing }
+    let .Some(node) = m.doc.get(root, key) else { return .Missing }
+    if m.doc.kind(node) == .Scalar && !m.doc.is_null(node) {
+        if m.doc.as_str(node) is .Some(s) { return .Text { value: s.clone() } }
+    }
+    .Null
+}
+
+/// The value as text, or nothing when it is missing, null or blank.
+pub fn Matter.text(m: Matter, key: str) -> Option<str> {
+    match m.get(key) {
+        .Text { value } => if value.trim().is_empty() { .None } else { .Some(value.clone()) }
+        .Null => .None
+        .Missing => .None
+    }
+}
+
+pub fn Matter.flag(m: Matter, key: str) -> bool {
+    m.text(key) == .Some("true")
+}
+
+/// A list, or a string split on whitespace.
+pub fn Matter.list(m: Matter, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(root) = m.doc.root_id() else { return out }
+    let .Some(node) = m.doc.get(root, key) else { return out }
+    if m.doc.kind(node) == .Seq {
+        for i in 0..m.doc.child_count(node) {
+            if m.doc.at(node, i) is .Some(item) {
+                if m.doc.as_str(item) is .Some(s) { out.push(s.clone()) }
+            }
+        }
+        return out
+    }
+    if m.text(key) is .Some(s) { return s.split_whitespace() }
+    out
+}
+
+/// The keys and values of a mapping.
+pub fn entries(doc: yaml.Doc, node: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    let next = doc.first_child(node)
+    while next is .Some(key) {
+        let .Some(value) = doc.next_child(node, key) else { break }
+        out.push((doc.as_str(key) ?? "", value))
+        next = doc.next_child(node, value)
+    }
+    out
+}
+
+fn Matter.node(m: Matter, path: Vec<str>) -> Option<yaml.NodeId> {
+    let node = m.doc.root_id()?
+    for key in path {
+        if m.doc.kind(node) != .Map { return .None }
+        node = m.doc.get(node, key)?
+    }
+    .Some(node)
+}
+
+/// The text of a nested value, or nothing when it is missing or blank.
+pub fn Matter.at(m: Matter, path: Vec<str>) -> Option<str> {
+    let node = m.node(path)?
+    if m.doc.kind(node) != .Scalar || m.doc.is_null(node) { return .None }
+    let text = m.doc.as_str(node)?
+    if text.trim().is_empty() { .None } else { .Some(text) }
+}
+
+pub fn Matter.has(m: Matter, key: str) -> bool { m.node([key.clone()]) is .Some(_) }
+
+/// The keys of a nested mapping.
+pub fn Matter.keys(m: Matter, path: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let node = m.node(path) ?? return out
+    if m.doc.kind(node) != .Map { return out }
+    for (key, _) in entries(m.doc, node) { out.push(key.clone()) }
+    out
+}
+
+/// Every field, for templates.
+pub fn Matter.record(m: Matter, mut store: bloodletter.data.Store, move into: bloodletter.data.Record) -> bloodletter.data.Record {
+    let r = into
+    let node = m.doc.root_id() ?? return r
+    if m.doc.kind(node) != .Map { return r }
+    for (key, value) in entries(m.doc, node) { r.set(key, store.from_yaml(m.doc, value)) }
+    r
+}
+
+pub fn Matter.value(m: Matter, mut store: bloodletter.data.Store) -> bloodletter.data.Value {
+    let node = m.doc.root_id() ?? return .Null
+    store.from_yaml(m.doc, node)
+}
+
+/// Reads a whole YAML file.
+pub fn read(text: str) -> Matter fails { yaml.Error } {
+    Matter { doc: yaml.parse(text)? }
+}
+
+fn without_leading_blanks(s: str) -> str {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if !std.text.is_ascii_space(s.byte(i)) { return s[from..].clone() }
+        if s.byte(i) == '\n' { from = i + 1 }
+    }
+    ""
+}
+
+/// Splits a file into front matter and body; `.None` when it has no front matter.
+pub fn split(text: str) -> Option<Source> fails { yaml.Error } {
+    if !text.starts_with("---") { return .None }
+    let start = (text.find("\n") ?? return .None) + 1
+    let at = start
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        if text[at..end].trim_end() == "---" {
+            let doc = yaml.parse(text[start..at])?
+            let from = if end < text.len() { end + 1 } else { end }
+            return .Some(Source { matter: Matter { doc: move doc }, body: without_leading_blanks(text[from..]) })
+        }
+        at = end + 1
+    }
+    .None
+}
+
+test "reads nested settings" {
+    let m = read("feed:\n  limit: 5\ncollections:\n  posts: {layout: post}\n  jobs:\nurl: x\n")?
+    assert m.at(["feed", "limit"]) == .Some("5")
+    assert m.at(["feed", "nope"]) is .None
+    assert m.keys(["collections"]) == ["posts", "jobs"]
+    assert m.at(["collections", "posts", "layout"]) == .Some("post")
+}
+
+test "splits front matter from the body" {
+    let .Some(s) = split("---\ntitle: Hi\nimage:\ntags: a, b\n---\nBody\n")? else { assert false; return }
+    assert s.body == "Body\n"
+    assert s.matter.text("title") == .Some("Hi")
+    assert s.matter.get("image") == .Null
+    assert s.matter.get("layout") == .Missing
+    assert s.matter.list("tags") == ["a,", "b"]
+}

@@ -1,0 +1,544 @@
+namespace bloodletter.md
+
+fn line_end(s: str, at: u64) -> u64 {
+    try { s.find_from("\n", at)? + 1 } catch { NotFound { .. } => s.len() }
+}
+
+fn is_blank(s: str, at: u64) -> bool {
+    let i = at
+    while i < s.len() && s.byte(i) != '\n' {
+        if !is_space(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn is_indented(s: str, at: u64) -> bool {
+    byte_or(s, at, 'x') == '\t' || s.matches_at(at, "    ")
+}
+
+/// The position after up to `most` spaces.
+fn margin(s: str, at: u64, most: u64) -> u64 {
+    let i = at
+    while i < s.len() && i - at < most && s.byte(i) == ' ' { i += 1 }
+    i
+}
+
+/// Whether a line opens or closes a block-level HTML element.
+fn is_html_line(s: str, at: u64) -> bool {
+    let i = margin(s, at, 3)
+    if byte_or(s, i, ' ') != '<' { return false }
+    let closing = byte_or(s, i + 1, ' ') == '/'
+    let from = if closing { i + 2 } else { i + 1 }
+    let end = skip_name(s, from)
+    if end == from { return false }
+    let word = from
+    while word < end && is_word(s.byte(word)) { word += 1 }
+    if listed(SPAN_TAGS, s[from..word]) || s[from..word] == "script" { return false }
+    !closing || byte_or(s, skip_space(s, end), ' ') == '>'
+}
+
+fn is_marker_line(s: str, at: u64) -> bool {
+    s.matches_at(margin(s, at, 3), "{:") || (byte_or(s, at, ' ') == '^' && is_blank(s, at + 1))
+}
+
+fn is_lazy_end(s: str, at: u64) -> bool {
+    at >= s.len() || is_blank(s, at) || is_marker_line(s, at) || is_html_line(s, at)
+}
+
+@derive(Copy)
+struct Marker {
+    ordered: bool
+    /// The position after the marker.
+    end: u64
+}
+
+fn list_marker(s: str, at: u64, most: u64) -> Option<Marker> {
+    let i = margin(s, at, most)
+    let b = byte_or(s, i, ' ')
+    let ordered = std.text.is_ascii_digit(b)
+    if ordered {
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+        if byte_or(s, i, ' ') != '.' { return .None }
+    } else if b != '*' && b != '-' && b != '+' {
+        return .None
+    }
+    let next = byte_or(s, i + 1, '\n')
+    if next == ' ' || next == '\t' || next == '|' { .Some(Marker { ordered: ordered, end: i + 1 }) } else { .None }
+}
+
+fn is_quote_line(s: str, at: u64) -> bool {
+    byte_or(s, margin(s, at, 3), ' ') == '>'
+}
+
+fn is_fence(s: str, at: u64) -> bool {
+    let i = margin(s, at, 3)
+    for n in 0..3 {
+        let b = byte_or(s, i + n, ' ')
+        if b != '`' && b != '~' { return false }
+    }
+    true
+}
+
+fn is_definition(s: str, at: u64) -> bool {
+    let i = margin(s, at, 3)
+    let next = byte_or(s, i + 1, '\n')
+    byte_or(s, i, ' ') == ':' && (next == ' ' || next == '\t' || next == '|')
+}
+
+fn atx_level(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) == '#' { i += 1 }
+    let next = byte_or(s, i, '\n')
+    if i - at <= 6 && (next == ' ' || next == '\t') { i - at } else { 0 }
+}
+
+fn is_rule(s: str, at: u64) -> bool {
+    let i = margin(s, at, 3)
+    let mark = byte_or(s, i, ' ')
+    if mark != '*' && mark != '-' && mark != '_' { return false }
+    let count: u64 = 0
+    while i < s.len() && s.byte(i) != '\n' {
+        let b = s.byte(i)
+        if b == mark { count += 1 } else if b != ' ' && b != '\t' { return false }
+        i += 1
+    }
+    count >= 3
+}
+
+fn is_paragraph_end(s: str, at: u64) -> bool {
+    is_lazy_end(s, at) || list_marker(s, at, 3) is .Some(_) || atx_level(s, at) > 0 || is_definition(s, at)
+        || is_quote_line(s, at) || is_fence(s, at)
+}
+
+/// The end of an indented block starting at `from`, lazy continuation included.
+fn indented_end(s: str, from: u64) -> u64 {
+    let at = from
+    loop {
+        let i = at
+        while i < s.len() && is_blank(s, i) { i = line_end(s, i) }
+        if i >= s.len() || !is_indented(s, i) { return at }
+        while i < s.len() && !is_blank(s, i) && (is_indented(s, i) || !is_lazy_end(s, i)) { i = line_end(s, i) }
+        at = i
+    }
+}
+
+fn unindent(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let end = line_end(s, at)
+        let skip: u64 = if byte_or(s, at, 'x') == '\t' { 1 } else if s.matches_at(at, "    ") { 4 } else { 0 }
+        out.push(s[at + skip..end])
+        at = end
+    }
+    out
+}
+
+/// Joins lazy continuation lines onto the line before, then removes the indent.
+fn indented_code(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let end = line_end(s, at)
+        if at > 0 && !is_blank(s, at) && !is_indented(s, at) && s.byte(margin(s, at, 3)) != '\t' {
+            out = drop_newline(out)
+            out.push(" ")
+        }
+        out.push(s[at..end])
+        at = end
+    }
+    unindent(out)
+}
+
+fn drop_newline(s: str) -> str {
+    if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+fn at_boundary(out: Vec<Node>) -> bool {
+    out.is_empty() || out[out.len() - 1].kind == .Blank
+}
+
+fn read_fence(s: str, at: u64) -> Option<(Node, u64)> {
+    let open = margin(s, at, 3)
+    let i = open
+    while byte_or(s, i, ' ') == '`' || byte_or(s, i, ' ') == '~' { i += 1 }
+    let fence = s[open..i].clone()
+    let body = line_end(s, i)
+    let lang = s[i..body].trim()
+    if lang.split_whitespace().len() > 1 { return .None }
+    let end = body
+    while end < s.len() {
+        let m = margin(s, end, 3)
+        if s.matches_at(m, fence) {
+            let rest = m + fence.len()
+            while byte_or(s, rest, ' ') == fence.byte(fence.len() - 1) { rest += 1 }
+            if is_blank(s, rest) {
+                return .Some((Node { kind: .Code, text: s[body..end].clone(), lang: lang }, line_end(s, rest)))
+            }
+        }
+        end = line_end(s, end)
+    }
+    .None
+}
+
+fn add_header(level: u64, contents: str, atx: bool, mut out: Vec<Node>) -> bool fails { Unsupported } {
+    let text = contents.trim_end()
+    if text.ends_with("}") && (text.contains(" {#") || text.contains("\t{#")) {
+        fail Unsupported { what: "a heading with its own id" }
+    }
+    if atx && text.ends_with("#") {
+        let i = text.len()
+        while i > 0 && text.byte(i - 1) == '#' { i -= 1 }
+        if i > 0 && (text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t') { text = text[0..i].trim_end() }
+    }
+    if text.is_empty() { return false }
+    out.push(Node { kind: .Header, text: text.trim_start(), level: level })
+    true
+}
+
+/// The underline level when the next line makes this one a heading.
+fn setext_level(s: str, next: u64) -> u64 {
+    let mark = byte_or(s, next, ' ')
+    if mark != '-' && mark != '=' { return 0 }
+    let i = next
+    while byte_or(s, i, ' ') == '-' || byte_or(s, i, ' ') == '=' { i += 1 }
+    if !is_blank(s, i) { 0 } else if mark == '-' { 2 } else { 1 }
+}
+
+/// kramdown would read these lines as a table.
+fn is_table(s: str, from: u64) -> bool {
+    let at = from
+    while at < s.len() && !is_blank(s, at) {
+        let code = false
+        let pipe = false
+        for i in at..line_end(s, at) {
+            if s.byte(i) == '`' { code = !code }
+            if s.byte(i) == '|' && !code && (i == at || s.byte(i - 1) != '\\') { pipe = true }
+        }
+        if !pipe { return false }
+        at = line_end(s, at)
+    }
+    true
+}
+
+/// `[name]:` or `[^name]:` at the start of a line: the name and what follows it.
+fn definition_name(s: str, at: u64) -> Option<(str, u64)> {
+    let i = margin(s, at, 3)
+    if byte_or(s, i, ' ') != '[' { return .None }
+    let close = s.find_from("]", i) ?? return .None
+    if close == i + 1 || close >= line_end(s, at) || byte_or(s, close + 1, ' ') != ':' { return .None }
+    .Some((s[i + 1..close].clone(), close + 2))
+}
+
+fn quoted(s: str) -> Option<str> {
+    if s.len() < 3 { return .None }
+    let q = s.byte(0)
+    if (q == '"' || q == '\'') && s.byte(s.len() - 1) == q { .Some(s[1..s.len() - 1].clone()) } else { .None }
+}
+
+fn read_link_def(mut d: Doc, s: str, name: str, from: u64) -> Option<u64> {
+    let end = line_end(s, from)
+    let rest = s[from..end].trim()
+    if rest.is_empty() { return .None }
+    let url = rest.clone()
+    let title: Option<str> = .None
+    for i in 1..rest.len() {
+        if !is_space(rest.byte(i - 1)) { continue }
+        if quoted(rest[i..]) is .Some(t) {
+            url = rest[0..i].trim_end()
+            title = .Some(t.clone())
+            break
+        }
+    }
+    if title is .None {
+        if quoted(s[end..line_end(s, end)].trim()) is .Some(t) {
+            title = .Some(t.clone())
+            end = line_end(s, end)
+        }
+    }
+    if url.starts_with("<") && url.ends_with(">") { url = url[1..url.len() - 1].clone() }
+    d.links.insert(link_id(name), LinkDef { url: url, title: title })
+    .Some(end)
+}
+
+fn read_paragraph(s: str, from: u64, mut out: Vec<Node>) -> u64 {
+    let at = line_end(s, from)
+    while !is_paragraph_end(s, at) { at = line_end(s, at) }
+    let text = s[from..at].trim_end()
+    let last = out.len()
+    if last > 0 && out[last - 1].kind == .P {
+        out[last - 1].text.push(if from >= 3 && s.matches_at(from - 3, "  \n") { "  \n" } else { "\n" })
+        out[last - 1].text.push(text)
+    } else {
+        out.push(Node { kind: .P, text: text.trim_start() })
+    }
+    at
+}
+
+fn read_quote(mut d: Doc, s: str, from: u64, mut out: Vec<Node>) -> u64 fails { Unsupported } {
+    let at = line_end(s, from)
+    while !is_lazy_end(s, at) { at = line_end(s, at) }
+    let inner = ""
+    let line = from
+    while line < at {
+        let end = line_end(s, line)
+        let i = line
+        if is_quote_line(s, line) {
+            i = margin(s, line, 3) + 1
+            if byte_or(s, i, 'x') == ' ' { i += 1 }
+        }
+        inner.push(s[i..end])
+        line = end
+    }
+    let node = Node { kind: .Quote }
+    parse_blocks(mut d, inner, mut node.children)?
+    out.push(node)
+    at
+}
+
+struct Item {
+    /// The first part is the item's own text, the second its nested list.
+    parts: Vec<str>
+    indent: u64
+    nested: bool
+}
+
+fn first_item_line(marker: u64, tail: str) -> Item {
+    if is_blank(tail, 0) { return Item { parts: [""], indent: 4, nested: false } }
+    let column = marker
+    let i: u64 = 0
+    while tail.byte(i) == ' ' || tail.byte(i) == '\t' {
+        column += if tail.byte(i) == '\t' { 4 - column % 4 } else { 1 }
+        i += 1
+    }
+    let text = tail[i..].clone()
+    let nested = list_marker(text, 0, 3) is .Some(_)
+    Item { parts: [text], indent: column, nested: nested }
+}
+
+/// Whether a line is indented enough to belong to an item.
+fn is_item_content(s: str, at: u64, indent: u64) -> bool {
+    let column: u64 = 0
+    let i = at
+    while i < s.len() && column < indent {
+        if s.byte(i) == '\t' && column % 4 == 0 { column += 4 } else if s.byte(i) == ' ' { column += 1 } else { return false }
+        i += 1
+    }
+    true
+}
+
+fn expand_leading_tabs(line: str) -> str {
+    let i: u64 = 0
+    while byte_or(line, i, ' ') == '\t' { i += 1 }
+    if i == 0 { line.clone() } else { "${"    ".repeat(i)}${line[i..]}" }
+}
+
+fn add_item_line(mut item: Item, raw: str) {
+    let line = expand_leading_tabs(raw)
+    let indented = margin(line, 0, item.indent) == item.indent
+    if indented { line = line[item.indent..].clone() }
+    let starts_list = list_marker(line, 0, 3) is .Some(_)
+    if starts_list && indented && !item.nested {
+        item.parts.push("")
+        item.nested = true
+    } else if starts_list && !indented && item.nested {
+        line = "${" ".repeat(item.indent + 4)}$line"
+    }
+    let last = item.parts.len() - 1
+    item.parts[last].push(line)
+}
+
+fn starts_with_paragraph(n: Node) -> bool {
+    !n.children.is_empty() && n.children[0].kind == .P && !n.children[0].transparent
+}
+
+/// Decides which items keep their `<p>`, following kramdown.
+fn tighten(mut list: Node) -> Option<Node> {
+    let trailing: Option<Node> = .None
+    let count = list.children.len()
+    for i in 0..count {
+        let kids = list.children[i].children.len()
+        if kids == 0 { continue }
+        if list.children[i].children[0].kind == .P {
+            let last = i + 1 == count
+            let blank_next = kids > 1 && list.children[i].children[1].kind == .Blank
+            let others_tight = count == 1
+            for j in 0..count - 1 {
+                if !starts_with_paragraph(list.children[j]) { others_tight = true }
+            }
+            if (!blank_next || (last && kids == 2)) && (!last || others_tight) {
+                if kids > 1 && !blank_next { list.children[i].children[0].text.push("\n") }
+                list.children[i].children[0].transparent = true
+            }
+        }
+        trailing = .None
+        if list.children[i].children[kids - 1].kind == .Blank {
+            list.children[i].children.truncate(kids - 1)
+            trailing = .Some(Node { kind: .Blank })
+        }
+    }
+    trailing
+}
+
+fn read_list(mut d: Doc, s: str, from: u64, ordered: bool, mut out: Vec<Node>) -> u64 fails { Unsupported } {
+    let items: Vec<Item> = []
+    let at = from
+    let after_blank = false
+    let most: u64 = 3
+    while at < s.len() {
+        let end = line_end(s, at)
+        if after_blank && is_rule(s, at) { break }
+        if list_marker(s, at, most) is .Some(m) {
+            if m.ordered == ordered {
+                let item = first_item_line(m.end - at, s[m.end..end])
+                if item.parts[0].starts_with("{:") { fail Unsupported { what: "an attribute list on a list item" } }
+                if item.parts[0].starts_with("[ ] ") || item.parts[0].starts_with("[x] ") { fail Unsupported { what: "a task list" } }
+                most = std.num.min(item.indent - 1, 3)
+                items.push(item)
+                after_blank = false
+                at = end
+                continue
+            }
+        }
+        let last = items.len() - 1
+        if is_blank(s, at) {
+            while end < s.len() && is_blank(s, end) { end = line_end(s, end) }
+            items[last].nested = true
+            let part = items[last].parts.len() - 1
+            items[last].parts[part].push(s[at..end])
+            after_blank = true
+        } else if is_item_content(s, at, items[last].indent) || (!after_blank && !is_lazy_end(s, at)) {
+            add_item_line(mut items[last], s[at..end])
+            after_blank = false
+        } else {
+            break
+        }
+        at = end
+    }
+    let list = Node { kind: if ordered { .Ol } else { .Ul } }
+    for item in items {
+        let node = Node { kind: .Li }
+        for part in item.parts { parse_blocks(mut d, part, mut node.children)? }
+        list.children.push(node)
+    }
+    let trailing = tighten(mut list)
+    out.push(list)
+    if trailing is .Some(_) { add_blank(mut out) }
+    at
+}
+
+fn add_blank(mut out: Vec<Node>) {
+    if out.is_empty() || out[out.len() - 1].kind != .Blank { out.push(Node { kind: .Blank }) }
+}
+
+/// An HTML block at `at`, or nothing when the line only looks like one.
+fn read_html(s: str, at: u64, mut out: Vec<Node>) -> Option<u64> fails { Unsupported } {
+    let end: u64 = 0
+    if scan_comment(s, at) is .Some(e) {
+        out.push(Node { kind: .Comment, text: s[at..e].clone() })
+        end = e
+    } else {
+        let tag = scan_tag(s, margin(s, at, 3))
+        let .Some(t) = tag else { return .None }
+        if listed(SPAN_TAGS, t.name) { return .None }
+        let bare = t.closed || listed(VOID_TAGS, t.name) || t.name == "script" || t.name == "style"
+        end = raw_element(s, move t, mut out)?
+        if bare { return .Some(end) }
+    }
+    let rest = end
+    while byte_or(s, rest, 'x') == ' ' || byte_or(s, rest, 'x') == '\t' { rest += 1 }
+    .Some(if byte_or(s, rest, 'x') == '\n' { rest + 1 } else { end })
+}
+
+fn refuse_unported(s: str, at: u64, out: Vec<Node>) fails { Unsupported } {
+    let i = margin(s, at, 3)
+    if s.matches_at(i, "{:") { fail Unsupported { what: "an attribute list or extension" } }
+    if s.matches_at(i, "*[") && definition_name(s, i + 1) is .Some(_) { fail Unsupported { what: "an abbreviation" } }
+    if byte_or(s, at, ' ') == '^' && is_blank(s, at + 1) { fail Unsupported { what: "an end-of-block marker" } }
+    if s.matches_at(i, "$$$$") { fail Unsupported { what: "maths" } }
+    if at_boundary(out) && is_table(s, at) { fail Unsupported { what: "a table" } }
+}
+
+fn parse_blocks(mut d: Doc, s: str, mut out: Vec<Node>) fails { Unsupported } {
+    let at: u64 = 0
+    while at < s.len() {
+        let end = line_end(s, at)
+        if is_blank(s, at) {
+            add_blank(mut out)
+            at = end
+            continue
+        }
+        if is_indented(s, at) {
+            end = indented_end(s, at)
+            out.push(Node { kind: .Code, text: indented_code(s[at..end]) })
+            at = end
+            continue
+        }
+        if is_fence(s, at) {
+            let fence = read_fence(s, at)
+            if fence is .Some(_) {
+                let .Some(f) = fence else { return }
+                let (node, next) = move f
+                out.push(node)
+                at = next
+                continue
+            }
+        }
+        if is_quote_line(s, at) {
+            at = read_quote(mut d, s, at, mut out)?
+            continue
+        }
+        let level = atx_level(s, at)
+        if level > 0 && add_header(level, s[at + level..end], true, mut out)? {
+            at = end
+            continue
+        }
+        if is_rule(s, at) {
+            out.push(Node { kind: .Rule })
+            at = end
+            continue
+        }
+        if list_marker(s, at, 3) is .Some(m) {
+            at = read_list(mut d, s, at, m.ordered, mut out)?
+            continue
+        }
+        if is_definition(s, at) && !out.is_empty() && !starts_block(out) { fail Unsupported { what: "a definition list" } }
+        if read_html(s, at, mut out)? is .Some(next) {
+            at = next
+            continue
+        }
+        if at_boundary(out) && end < s.len() {
+            let under = setext_level(s, end)
+            if under > 0 && add_header(under, s[at..end], false, mut out)? {
+                at = line_end(s, end)
+                continue
+            }
+        }
+        refuse_unported(s, at, out)?
+        if definition_name(s, at) is .Some(def) {
+            if def.0.starts_with("^") {
+                let next = indented_end(s, end)
+                let note: Vec<Node> = []
+                parse_blocks(mut d, unindent(s[def.1..next]), mut note)?
+                d.notes.insert(def.0[1..].clone(), note)
+                out.push(Node { kind: .Eob })
+                at = next
+                continue
+            }
+            if read_link_def(mut d, s, def.0, def.1) is .Some(next) {
+                out.push(Node { kind: .Eob })
+                at = next
+                continue
+            }
+        }
+        at = read_paragraph(s, at, mut out)
+    }
+}
+
+/// Whether the next line can't continue a definition list.
+fn starts_block(out: Vec<Node>) -> bool {
+    let n = out.len()
+    let last = out[n - 1].kind
+    last != .P && !(last == .Blank && n > 1 && out[n - 2].kind == .P)
+}

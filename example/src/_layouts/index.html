@@ -1,0 +1,12 @@
+---
+layout: base
+---
+{{ content | raw }}
+<ul>
+  {% for recipe in paginator.items %}
+    <li><a href="{{ recipe.url }}">{{ recipe.title }}</a></li>
+  {% endfor %}
+</ul>
+{% if paginator.next %}
+  <a href="{{ paginator.next }}">Older</a>
+{% endif %}

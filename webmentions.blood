@@ -1,0 +1,163 @@
+/// Saved webmentions, matched to the pages they mention. They come from other
+/// people's sites, so only http(s) links are kept; templates escape the text.
+namespace bloodletter.webmentions
+
+const REPLY_LIMIT: u64 = 280
+
+pub struct Mention {
+    priv property: str
+    priv target: str
+    priv author: str
+    priv author_url: str
+    priv url: str
+    priv text: str
+    priv published: str
+}
+
+pub fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+fn nested(v: std.json.Value, outer: str, key: str) -> str {
+    if v.get_view(outer) is .Some(x) { field(x, key) } else { "" }
+}
+
+fn first_of(a: str, b: str) -> str {
+    if a.is_empty() { b.clone() } else { a.clone() }
+}
+
+pub fn read(json: str) -> Vec<Mention> fails { std.json.Bad } {
+    let feed = std.json.Value.parse(json)?
+    let out: Vec<Mention> = []
+    let .Some(children) = feed.get_view("children") else { return out }
+    for i in 0..children.len() {
+        if children.at_view(i) is .Some(m) {
+            out.push(Mention {
+                property: field(m, "wm-property"), target: field(m, "wm-target"),
+                author: nested(m, "author", "name").trim(), author_url: nested(m, "author", "url"),
+                url: field(m, "url"),
+                text: first_of(nested(m, "content", "text").trim(), field(m, "summary").trim()),
+                published: first_of(field(m, "published"), field(m, "wm-received")),
+            })
+        }
+    }
+    out
+}
+
+fn is_web(url: str) -> bool {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b >= 127 || b == '"' || b == '<' || b == '>' || b == '\\' || b == '^' || b == '`' || b == '{' || b == '|' || b == '}' { return false }
+    }
+    true
+}
+
+fn without_scheme(url: str) -> str {
+    let at = url.find("://") ?? return url.clone()
+    url[at + 3..].clone()
+}
+
+/// A URL reduced to what identifies the page.
+fn page_key(url: str) -> str {
+    let key = without_scheme(url)
+    if key.ends_with(".html") { key = key[0..key.len() - 5].clone() }
+    if url.ends_with("/index.html") { key = key[0..key.len() - 6].clone() }
+    if key.ends_with("/") { key = key[0..key.len() - 1].clone() }
+    key.lower()
+}
+
+fn author_name(m: Mention) -> str {
+    if !m.author.is_empty() { return m.author.clone() }
+    if !is_web(m.url) { return "Someone" }
+    let rest = without_scheme(m.url)
+    let end = rest.find("/") ?? rest.len()
+    rest[0..end].clone()
+}
+
+fn link(url: str) -> bloodletter.data.Value { if is_web(url) { .Text(url.clone()) } else { .Null } }
+
+/// What kind of reply this is, or empty for likes and reposts.
+fn reply_kind(property: str) -> str {
+    match property {
+        "in-reply-to" => "reply"
+        "mention-of" => "mention"
+        "bookmark-of" => "bookmark"
+        _ => ""
+    }
+}
+
+fn shorten(s: str) -> str {
+    let count: u64 = 0
+    let cut: u64 = 0
+    for c in s.chars() {
+        count += 1
+        if count < REPLY_LIMIT { cut += std.text.from_scalar(c).len() }
+    }
+    if count > REPLY_LIMIT { "${s[0..cut].trim_end()}…" } else { s.clone() }
+}
+
+/// When a mention was published, if it says so in a form this can read.
+fn Mention.time(m: Mention) -> Option<bloodletter.dates.Moment> needs { std.sys.Clock } fails { std.sys.IoError } {
+    try { .Some(bloodletter.dates.parse_stamp(m.published)?) } catch {
+        std.Malformed { .. } => .None
+        _ => ?
+    }
+}
+
+fn Mention.record(m: Mention) -> bloodletter.data.Record needs { std.sys.Clock } fails { std.sys.IoError } {
+    let r = bloodletter.data.Record.new()
+    r.set("kind", .Text(reply_kind(m.property)))
+    r.set("author", .Text(author_name(m)))
+    r.set("author_url", link(if is_web(m.author_url) { m.author_url } else { m.url }))
+    r.set("url", link(m.url))
+    r.set("text", .Text(shorten(m.text)))
+    r.set("date", .Null)
+    r.set("stamp", .Null)
+    if m.time()? is .Some(time) {
+        r.set("date", .Date(time))
+        r.set("stamp", .Text(time.iso8601(m.published.ends_with("Z"))))
+    }
+    r
+}
+
+/// The mentions of one page, as `total`, `replies`, `likes` and `reposts`.
+pub fn about(target: str, all: Vec<Mention>, mut store: bloodletter.data.Store) -> bloodletter.data.Value needs { std.sys.Clock } fails { std.sys.IoError } {
+    let replies: Vec<bloodletter.data.Value> = []
+    let likes: Vec<bloodletter.data.Value> = []
+    let reposts: Vec<bloodletter.data.Value> = []
+    let total: i64 = 0
+    let key = page_key(target)
+    for m in all {
+        if page_key(m.target) != key { continue }
+        total += 1
+        let value = store.add(m.record()?)
+        if m.property == "like-of" {
+            likes.push(value)
+        } else if m.property == "repost-of" {
+            reposts.push(value)
+        } else if !reply_kind(m.property).is_empty() {
+            replies.push(value)
+        }
+    }
+    let r = bloodletter.data.Record.new()
+    r.set("total", .Int(total))
+    r.set("replies", .List(replies))
+    r.set("likes", .List(likes))
+    r.set("reposts", .List(reposts))
+    store.add(r)
+}
+
+test "page addresses match whatever their scheme or ending" {
+    assert page_key("http://Example.com/a/index.html") == page_key("https://example.com/a/")
+    assert page_key("https://example.com/a.html") == "example.com/a"
+}
+
+test "only web links are kept" {
+    assert is_web("https://example.com/a")
+    assert !is_web("javascript:alert(1)")
+    assert !is_web("https://example.com/\"onclick=")
+}

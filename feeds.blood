@@ -1,0 +1,64 @@
+namespace bloodletter.feeds
+
+fn uri_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b > 32 && b < 127 && !"\"<>^`{|}\\%".contains(std.text.from_scalar(b.to_u32())) {
+            out.push_byte(b)
+        } else {
+            out.push("%${std.text.to_hex([b]).upper()}")
+        }
+    }
+    out
+}
+
+pub fn atom(c: bloodletter.settings.Settings, now: bloodletter.dates.Moment, posts: Vec<bloodletter.site.Page>, contents: Vec<str>) -> str needs { std.sys.Clock } fails { std.sys.IoError, bloodletter.md.Unsupported } {
+    let title = bloodletter.text.escape_xml(bloodletter.text.squish(bloodletter.text.strip_tags(bloodletter.md.smarten(c.title)?)))
+    let maker = if c.generator_url.is_empty() { "" } else { " uri=\"${bloodletter.text.escape_xml(c.generator_url)}\"" }
+    let out = "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\" ><generator$maker version=\"0.2.0\">Bloodletter</generator><link href=\"${c.url}/feed.xml\" rel=\"self\" type=\"application/atom+xml\" /><link href=\"${c.url}/\" rel=\"alternate\" type=\"text/html\" /><updated>${now.xmlschema()?}</updated><id>${c.url}/feed.xml</id><title type=\"html\">$title</title><subtitle>${bloodletter.text.escape_xml(c.description)}</subtitle>"
+    for i in 0..posts.len() {
+        let p = posts[i]
+        let stamp = p.date.xmlschema()?
+        let link = "${c.url}${p.url}"
+        let heading = bloodletter.text.escape_xml(bloodletter.text.squish(bloodletter.text.strip_tags(bloodletter.md.smarten(p.title)?)))
+        out.push("<entry><title type=\"html\">$heading</title><link href=\"$link\" rel=\"alternate\" type=\"text/html\" title=\"${bloodletter.text.escape_xml(p.title)}\" /><published>$stamp</published><updated>$stamp</updated><id>repo://${p.collection}.collection/${bloodletter.text.escape_xml(uri_escape(p.path))}</id><content type=\"html\" xml:base=\"${bloodletter.text.escape_xml(link)}\">${bloodletter.text.escape_xml(contents[i].trim())}</content><author><name>${bloodletter.text.escape_xml(p.matter.text("author") ?? "")}</name></author>")
+        for tag in p.tags { out.push("<category term=\"${bloodletter.text.escape_xml(tag)}\" />") }
+        if p.image is .Some(path) {
+            let image = bloodletter.text.escape_xml(if path.contains("://") { path.clone() } else { "${c.url}$path" })
+            out.push("<media:thumbnail xmlns:media=\"http://search.yahoo.com/mrss/\" url=\"$image\" /><media:content medium=\"image\" url=\"$image\" xmlns:media=\"http://search.yahoo.com/mrss/\" />")
+        }
+        out.push("</entry>")
+    }
+    out.push("</feed>")
+    out
+}
+
+/// Addresses are escaped twice because the sitemap plugin does it, which only
+/// shows in addresses with an apostrophe.
+fn address(url: str) -> str {
+    bloodletter.text.escape(if url.contains("'") { bloodletter.text.escape_xml(url) } else { url.clone() })
+}
+
+/// Three groups because the sitemap plugin indents and spaces them differently.
+pub struct Links {
+    pub resources: Vec<(str, bloodletter.dates.Moment)>
+    pub listings: Vec<str>
+    pub documents: Vec<(str, bloodletter.dates.Moment)>
+}
+
+fn link(url: str, stamp: str, indent: str) -> str {
+    "$indent<url>\n$indent  <loc>${address(url)}</loc>\n$indent  <lastmod>$stamp</lastmod>\n$indent</url>\n"
+}
+
+pub fn sitemap(c: bloodletter.settings.Settings, stamp: bloodletter.dates.Moment, links: Links) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n\n<urlset xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"http://www.sitemaps.org/schemas/sitemap/0.9 http://www.sitemaps.org/schemas/sitemap/0.9/sitemap.xsd\" xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n\n"
+    for (path, date) in links.resources { out.push(link("${c.url}$path", date.xmlschema()?, "      ")) }
+    out.push("\n")
+    let now = stamp.xmlschema()?
+    for path in links.listings { out.push(link("${c.url}$path", now, "    ")) }
+    out.push("\n")
+    for (path, date) in links.documents { out.push(link("${c.url}$path", date.xmlschema()?, "    ")) }
+    out.push("</urlset>\n")
+    out
+}

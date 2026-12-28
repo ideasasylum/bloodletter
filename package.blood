@@ -1,0 +1,10 @@
+Package {
+    name: "bloodletter"
+    version: "0.2.0"
+    entry: "bloodletter.main"
+    deps: [
+        Dep { name: "yaml", source: .Blood, caps: [] }
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

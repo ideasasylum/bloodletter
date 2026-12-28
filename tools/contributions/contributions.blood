@@ -1,0 +1,250 @@
+/// Saves a GitHub user's contributions calendar as JSON, laid out ready for a
+/// template to draw. Whatever cannot be fetched keeps its saved copy, so a
+/// network problem never breaks a build. curl makes the requests because
+/// Blood's TLS has not been audited.
+namespace contributions
+
+const YEARS: i64 = 10
+const HISTORY_FROM: i64 = 2015
+const CELL: u64 = 11
+const STEP: u64 = 14
+const TOP: u64 = 18
+/// Room for the last month's label.
+const LABEL: u64 = 34
+
+@derive(std.Json)
+struct Month { x: u64, label: str }
+
+@derive(std.Json)
+struct Day { x: u64, y: u64, level: u64, label: str }
+
+@derive(std.Json)
+struct Year {
+    year: i64
+    total: u64
+    complete: bool
+    /// Of the busiest year, with one decimal.
+    percent: str
+    /// Whether there is room to write the total above the bar.
+    labelled: bool
+}
+
+@derive(std.Json)
+struct Counts { year: i64, counts: Vec<u64> }
+
+@derive(std.Json)
+struct Saved {
+    to: str
+    total: Option<u64>
+    width: u64
+    height: u64
+    months: Vec<Month>
+    days: Vec<Day>
+    years: Vec<Year>
+    since: i64
+    years_total: u64
+    /// Every day of each finished year.
+    history: Vec<Counts>
+}
+
+struct Cell { date: str, level: str, count: Option<u64> }
+
+fn fetch(url: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-fsS", "--proto", "=https", "--connect-timeout", "5", "--max-time", "15", "--user-agent", "bl-contributions", url.clone()]
+    let done = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+    if done.status is .Code { code: 0 } { .Some(done.stdout.clone()) } else { .None }
+}
+
+/// The text between `open` and the next `close`.
+fn between(text: str, open: str, close: str) -> Option<str> {
+    let from = text.find(open) ?? return .None
+    let rest = text[from + open.len()..]
+    let to = rest.find(close) ?? return .None
+    .Some(rest[0..to].clone())
+}
+
+/// The count at the start of a tooltip such as "3 contributions on March 4th."
+fn tooltip_count(text: str) -> Option<u64> {
+    let t = text.trim_start()
+    if t.starts_with("No contribution") { return .Some(0) }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < t.len() && i < 9 && std.text.is_ascii_digit(t.byte(i)) {
+        n = n * 10 + (t.byte(i) - '0').to_u64()
+        i += 1
+    }
+    if i > 0 && t[i..].starts_with(" contribution") { .Some(n) } else { .None }
+}
+
+/// The days in GitHub's calendar, in date order.
+fn cells(html: str) -> Vec<Cell> {
+    let counts: Map<str, u64> = Map.new()
+    for part in html.split("<tool-tip") {
+        let .Some(id) = between(part, " for=\"", "\"") else { continue }
+        let .Some(text) = between(part, ">", "<") else { continue }
+        if tooltip_count(text) is .Some(n) { counts.insert(id, n) }
+    }
+    let out: Vec<Cell> = []
+    for part in html.split("<td") {
+        let end = part.find(">") ?? continue
+        let tag = part[0..end].clone()
+        if !tag.contains("ContributionCalendar-day") { continue }
+        let .Some(date) = between(tag, " data-date=\"", "\"") else { continue }
+        let .Some(level) = between(tag, " data-level=\"", "\"") else { continue }
+        let count: Option<u64> = .None
+        if between(tag, " id=\"", "\"") is .Some(id) { count = try { .Some(counts.get(id)?) } catch { NotFound { .. } => .None } }
+        out.push(Cell { date: date, level: level, count: count })
+    }
+    out.sort_by { a, b => a.date.cmp(b.date) }
+    out
+}
+
+fn day_number(date: str) -> i64 fails { std.Malformed } {
+    std.time.days_from_civil(std.time.parse_date(date)?)
+}
+
+fn page(user: str, query: str) -> Vec<Cell> needs { std.sys.Process } {
+    cells(fetch("https://github.com/users/$user/contributions$query") ?? return [])
+}
+
+fn sum(counts: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for n in counts { total += n }
+    total
+}
+
+/// Finished years never change, so only years without saved counts are fetched.
+fn years_for(user: str, saved: Option<Saved>, current: i64) -> Vec<Counts> needs { std.sys.Process } {
+    let out: Vec<Counts> = []
+    for year in std.num.min(current - YEARS + 1, HISTORY_FROM)..current + 1 {
+        let known: Vec<u64> = []
+        if saved is .Some(s) {
+            for h in s.history {
+                if h.year == year { known = h.counts.clone() }
+            }
+        }
+        if known.is_empty() {
+            for d in page(user, "?from=$year-01-01&to=$year-12-31") {
+                if d.date.starts_with("$year") { known.push(d.count ?? 0) }
+            }
+        }
+        if known.is_empty() && year == current && saved is .Some(s) {
+            for y in s.years {
+                if y.year == year { known = [y.total] }
+            }
+        }
+        if !known.is_empty() { out.push(Counts { year: year, counts: known }) }
+    }
+    out
+}
+
+/// `n` out of `most` as a percentage with one decimal.
+fn percent(n: u64, most: u64) -> str {
+    if most == 0 { return "0.0" }
+    let tenths = (n * 2000 + most) / (2 * most)
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn bars(all: Vec<Counts>, current: i64) -> Vec<Year> {
+    let first = if all.len() > YEARS.to_u64() { all.len() - YEARS.to_u64() } else { 0 }
+    let totals: Vec<u64> = []
+    for i in first..all.len() { totals.push(sum(all[i].counts)) }
+    let peak: u64 = 0
+    for i in 0..totals.len() {
+        if totals[i] > totals[peak] { peak = i }
+    }
+    let out: Vec<Year> = []
+    for i in 0..totals.len() {
+        let year = all[first + i].year
+        let labelled = i == peak || i + 1 == totals.len() || (i == 0 && peak > 1)
+        out.push(Year { year: year, total: totals[i], complete: year < current, percent: percent(totals[i], totals[peak]), labelled: labelled })
+    }
+    out
+}
+
+/// Lays the days out in weeks that start on Sunday, with a label where each month begins.
+fn lay_out(found: Vec<Cell>, all: Vec<Counts>, current: i64) -> Saved fails { std.Malformed } {
+    let first = day_number(found[0].date)?
+    let base = first - (first + 4) % 7
+    let days: Vec<Day> = []
+    let months: Vec<Month> = []
+    let total: Option<u64> = .None
+    let labelled_week: i64 = -1
+    let last_x: u64 = 0
+    for d in found {
+        let number = day_number(d.date)?
+        let week = (number - base) / 7
+        let x = week.to_u64() * STEP
+        last_x = x
+        if week != labelled_week {
+            labelled_week = week
+            let label = std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: number * 86400000000000 }, 0), "%b")
+            if months.is_empty() || months[months.len() - 1].label != label { months.push(Month { x: x, label: label }) }
+        }
+        let count = if d.count is .Some(n) { "$n contributions" } else { "Contributions" }
+        if d.count is .Some(n) { total = .Some((total ?? 0) + n) }
+        days.push(Day { x: x, y: TOP + ((number - base) % 7).to_u64() * STEP, level: (d.level.byte(0) - '0').to_u64(), label: "$count on ${d.date}" })
+    }
+    if months.len() > 1 && months[1].x - months[0].x < 3 * STEP { let _ = months.try_remove(0) }
+    let years = bars(all, current)
+    let years_total: u64 = 0
+    for y in years { years_total += y.total }
+    let history: Vec<Counts> = []
+    for y in all {
+        if y.year < current { history.push(y.clone()) }
+    }
+    Saved {
+        to: found[found.len() - 1].date.clone(), total: total,
+        width: std.num.max(last_x + CELL, months[months.len() - 1].x + LABEL), height: TOP + 6 * STEP + CELL,
+        months: months, days: days, since: if years.is_empty() { current } else { years[0].year }, years: years, years_total: years_total, history: history,
+    }
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: bl-contributions USER FILE")
+        return 2
+    }
+    let file = args[1].clone()
+    let saved: Option<Saved> = .None
+    let text = std.sys.Fs.read_text(file) ?? ""
+    if !text.is_empty() { saved = (try std.json.decode<Saved>(text)).ok() }
+    let found = page(args[0], "")
+    if found.is_empty() {
+        std.sys.Stdio.eprintln("bl-contributions: could not reach GitHub; keeping the saved copy")
+        return if saved is .Some(_) { 0 } else { 1 }
+    }
+    let current = std.time.at_offset(std.sys.Clock.wall(), 0).date.year.to_i64()
+    std.sys.write_text(file, std.json.encode_pretty(lay_out(found, years_for(args[0], saved, current), current)?))?
+    std.sys.Stdio.write_out("saved ${found.len()} days of contributions\n")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    try { run(std.os.args())? } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bl-contributions: cannot read or write $path")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bl-contributions: GitHub's calendar has a date this can't read; keeping the saved copy")
+            0
+        }
+    }
+}
+
+test "tooltips give the day's count" {
+    assert tooltip_count("\n  12 contributions on March 4th.") == .Some(12)
+    assert tooltip_count("No contributions on March 5th.") == .Some(0)
+    assert tooltip_count("Something else") == .None
+}
+
+test "days fall in weeks that start on Sunday" {
+    let found: Vec<Cell> = [Cell { date: "2026-12-26", level: "2", count: .Some(5) }, Cell { date: "2026-12-27", level: "0", count: .Some(0) }]
+    let s = lay_out(found, [Counts { year: 2025, counts: [1, 2] }, Counts { year: 2026, counts: [6] }], 2026)?
+    assert s.days[0].x == 0 && s.days[0].y == TOP + 6 * STEP
+    assert s.days[1].x == STEP && s.days[1].y == TOP
+    assert s.days[0].label == "5 contributions on 2026-12-26"
+    assert s.years[0].percent == "50.0" && s.history.len() == 1
+}

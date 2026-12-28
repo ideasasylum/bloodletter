@@ -1,0 +1,186 @@
+/// A local preview: serves the built site, rebuilds it when a source file
+/// changes, and reloads open pages.
+namespace bloodletter.serve
+
+const STATUS_PATH: str = "/_preview"
+const CHECK_MS: u64 = 300
+
+/// Reloads the page after a good build and shows the message from a failed one.
+const SCRIPT: str = r#"<script>
+(() => {
+  const version = "VERSION"
+  let bar
+  const check = async () => {
+    try {
+      const status = await (await fetch("/_preview", { cache: "no-store" })).json()
+      if (status.error) {
+        if (!bar) {
+          bar = document.createElement("pre")
+          bar.style.cssText = "position:fixed;inset:auto 0 0 0;z-index:9999;margin:0;padding:1rem;background:#7f1d1d;color:#fff;font:14px monospace;white-space:pre-wrap"
+          document.body.append(bar)
+        }
+        bar.textContent = "Build failed: " + status.error
+      } else if (status.version !== version) {
+        return location.reload()
+      }
+    } catch {}
+    setTimeout(check, 500)
+  }
+  check()
+})()
+</script>"#
+
+@derive(std.Json)
+struct Status { version: str, error: str }
+
+struct Preview {
+    root: str
+    out: str
+    assets: bloodletter.settings.Assets
+    sources: str
+    manifest: str
+    status: Status
+}
+
+/// Names, sizes and times of the files under `dir`, which change when any file does.
+fn listing_of(dir: str, mut into: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with(".") { continue }
+        let path = "$dir/${entry.name}"
+        if entry.kind == .Dir {
+            listing_of(path, mut into)?
+            continue
+        }
+        let stat = std.sys.Fs.stat(path)?
+        into.push("$path ${stat.len} ${stat.modified.ns}\n")
+    }
+}
+
+/// Rewrites the file that makes Tailwind look for new class names. It may not be
+/// in git, so it also has to exist before the assets are first built.
+fn touch(root: str, a: bloodletter.settings.Assets) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if a.touch.is_empty() { return }
+    std.sys.write_text("$root/${a.touch}", "/* ${std.sys.Clock.wall().ns / 1000000000} */")?
+}
+
+/// Rebuilds the site if anything changed since the last build.
+fn Preview.refresh(mut p: Preview) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let sources = ""
+    let manifest = ""
+    try {
+        listing_of("${p.root}/src", mut sources)?
+        sources.push(std.sys.Fs.read_text("${p.root}/bloodletter.yml")?)
+        if !p.assets.manifest.is_empty() { manifest = std.sys.Fs.read_text("${p.root}/${p.assets.manifest}")? }
+    } catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let edited = sources != p.sources
+    if !edited && manifest == p.manifest { return }
+    let first = p.status.version.is_empty()
+    let started = std.sys.Clock.wall().ns
+    let error = ""
+    let now = bloodletter.dates.in_local(std.sys.Clock.wall()) ?? return
+    if bloodletter.build.attempt(p.root, p.out, now, true) is .Err(message) { error = message.clone() }
+    let finished = std.sys.Clock.wall().ns
+    std.sys.Stdio.eprintln(if error.is_empty() { "bloodletter: built in ${(finished - started) / 1000000} ms" } else { "bloodletter: $error" })
+    if edited && !first {
+        touch(p.root, p.assets) ?? ()
+    }
+    p.sources = sources
+    p.manifest = manifest
+    p.status = Status { version: "$finished", error: error }
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? return false
+    stat.kind == .File
+}
+
+/// The HTML file for a path, which may leave off `.html` as on Cloudflare.
+fn page_file(out: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.contains("..") || path.contains("//") || path.contains("\0") { return .None }
+    let bare = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    for name in [path.clone(), "$bare.html", "$bare/index.html"] {
+        if name.ends_with(".html") && is_file("$out$name") { return .Some("$out$name") }
+    }
+    .None
+}
+
+fn page(file: str, status: u16, version: str) -> http.Response needs { std.sys.Fs } {
+    let html = std.sys.Fs.read_text(file) ?? return http.Response.text(404, "Not found\n")
+    let script = SCRIPT.replace("VERSION", version)
+    let shown = html.replace("</body>", "$script</body>")
+    http.Response.text(status, shown).with_content_type("text/html; charset=utf-8").with_header("cache-control", "no-store")
+}
+
+fn answer(p: Preview, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let raw = std.bytes.to_str(req.path()) ?? return http.Response.text(400, "Bad path\n")
+    if raw == STATUS_PATH { return http.Response.json(200, p.status) }
+    let decoded = std.enc.percent_decode_bytes(req.path()) ?? return http.Response.text(400, "Bad path\n")
+    let path = std.bytes.to_str(decoded.view_of()) ?? return http.Response.text(400, "Bad path\n")
+    if page_file(p.out, path) is .Some(file) {
+        if !path.ends_with("/") && file.ends_with("$path/index.html") {
+            return http.Response.empty(302).with_header("location", "$raw/")
+        }
+        return page(file, 200, p.status.version)
+    }
+    let found = http.serve_file(std.path.OsPath.from_str(p.out), raw, req, http.FileOptions { cache_control: .Some("no-cache") })
+    if found.status == 404 { page("${p.out}/404.html", 404, p.status.version) } else { found }
+}
+
+layer Site(preview: view std.sync.Shared<std.sync.Mutex<Preview>>): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        std.sync.Shared.with_mutex(preview, { mut p => answer(p, req) })
+    }
+}
+
+fn command(root: str, line: str) -> std.sys.Command {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "exec $line"]
+    std.sys.in_dir(mut cmd, root)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd
+}
+
+/// Serves the site in `root` until interrupted, building it in `output`.
+pub fn run(root: str, port: u16) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, yaml.Error, bloodletter.site.Problem, http.RouteConflict } {
+    let assets = bloodletter.settings.load(root)?.assets.clone()
+    let listener = try { http.listen(port)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodletter: cannot listen on port $port; is another preview running?")
+            return 1
+        }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+
+    touch(root, assets)?
+    if !assets.build.is_empty() {
+        if std.sys.Process.run_status(command(root, assets.build))?.status is .Code { code: 0 } {} else {
+            std.sys.Stdio.eprintln("bloodletter: ${assets.build} failed")
+            return 1
+        }
+    }
+    let watch = command(root, if assets.watch.is_empty() { "sleep 2147483647" } else { assets.watch })
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let watcher = std.sys.spawn_io(watch, options)?
+    defer watcher.abort()
+
+    let start = Preview { root: root.clone(), out: "$root/output", assets: assets, sources: "", manifest: "", status: Status { version: "", error: "" } }
+    start.refresh()
+    let preview = std.sync.Shared.new_mutex(move start)
+    defer { std.sync.Shared.release_mutex(move preview) }
+    std.sys.Stdio.eprintln("bloodletter: http://localhost:$port (Ctrl-C to stop)")
+    provide { Site(preview) } {
+        http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(CHECK_MS), drain_ms: 500 }, { _ =>
+            std.sync.Shared.with_mutex(preview, { mut p => p.refresh() })
+            .Continue
+        })?
+    }
+    0
+}

@@ -1,0 +1,218 @@
+namespace bloodletter.site
+
+/// Something wrong with a site's files, in words for its author.
+pub struct Problem {
+    pub what: str
+}
+
+/// The name for pages outside any collection.
+pub const PAGES: str = "pages"
+
+pub struct Page {
+    pub collection: str
+    /// Relative to `src`, for example `_posts/2026-08-19-the-point.md`.
+    pub path: str
+    /// Empty when the page isn't written on its own.
+    pub url: str
+    pub file: str
+    pub title: str
+    pub date: bloodletter.dates.Moment
+    pub image: Option<str>
+    pub description: Option<str>
+    pub layout: str
+    pub tags: Vec<str>
+    pub draft: bool
+    /// Shows a paginated list, so it may be written more than once.
+    pub listing: bool
+    pub matter: bloodletter.front.Matter
+    pub body: str
+}
+
+pub struct Group {
+    pub name: str
+    /// Newest first.
+    pub pages: Vec<Page>
+}
+
+fn is_slug_char(c: std.text.Char) -> bool {
+    if c >= 128 { return std.text.is_alphanumeric(c) }
+    let b = c.to_u8()
+    std.text.is_ascii_alnum(b) || "._~!$$&'()+,;=@".contains(std.text.from_scalar(c))
+}
+
+/// Bridgetown's "pretty" slug: runs of other characters become one hyphen.
+pub fn slugify(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        if is_slug_char(c) {
+            if gap { out.push("-") }
+            gap = false
+            out.push_scalar(c)
+        } else {
+            gap = true
+        }
+    }
+    if gap { out.push("-") }
+    out = out.trim_matches("-")
+    out.lower()
+}
+
+/// The file name without its folder or extension.
+pub fn stem(path: str) -> str {
+    let from = try { path.rfind("/")? + 1 } catch { NotFound { .. } => 0 }
+    let to = path.rfind(".") ?? path.len()
+    path[from..to].clone()
+}
+
+fn is_dated(name: str) -> bool {
+    name.len() > 11 && name.byte(4) == '-' && name.byte(7) == '-' && name.byte(10) == '-'
+}
+
+fn titleize(slug: str) -> str {
+    let words: Vec<str> = []
+    for w in slug.replace("_", "-").replace(" ", "-").split("-") {
+        if !w.is_empty() { words.push("${w[0..1].upper()}${w[1..].lower()}") }
+    }
+    std.text.join(words, " ")
+}
+
+pub fn file_for(url: str) -> str {
+    if url.ends_with("/") { return "${url[1..]}index.html" }
+    if url.contains(".xml") || url.contains(".txt") { return url[1..].clone() }
+    "${url[1..]}.html"
+}
+
+const PARTS: [str; 5] = [":year", ":month", ":day", ":slug", ":name"]
+
+pub fn check_permalink(permalink: str) fails { Problem } {
+    let rest = permalink.clone()
+    for part in PARTS { rest = rest.replace(part, "") }
+    if rest.contains(":") { fail Problem { what: "the permalink $permalink can only use ${std.text.join([":year", ":month", ":day", ":slug"], ", ")} and :name" } }
+    if !permalink.is_empty() && !permalink.starts_with("/") { fail Problem { what: "the permalink $permalink must start with /" } }
+}
+
+/// `:slug` is the file name made safe for a URL; `:name` is the file name as it is.
+fn fill(permalink: str, name: str, date: bloodletter.dates.Moment) -> str {
+    let out = permalink.replace(":year", date.format("%Y")).replace(":month", date.format("%m")).replace(":day", date.format("%d"))
+    out.replace(":slug", slugify(name)).replace(":name", name)
+}
+
+/// `about.md` is at `/about/`, and a folder's `index.md` at the folder itself.
+fn page_url(path: str) -> str {
+    let bare = path[0..path.rfind(".") ?? path.len()].clone()
+    if bare == "index" { return "/" }
+    if bare.ends_with("/index") { return "/${bare[0..bare.len() - 5]}" }
+    "/$bare/"
+}
+
+fn load_page(s: bloodletter.settings.Settings, c: Option<bloodletter.settings.Collection>, root: str, path: str, now: bloodletter.dates.Moment) -> Option<Page>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Problem }
+{
+    let text = std.sys.Fs.read_text("$root/src/$path")?
+    let split = try { bloodletter.front.split(text)? } catch {
+        yaml.Error { msg, line, .. } => fail Problem { what: "$path, front matter line $line: $msg" }
+    }
+    let .Some(source) = split else { return .None }
+    let bloodletter.front.Source { matter, body } = move source
+    if matter.text("published") == .Some("false") { return .None }
+
+    let file_name = stem(path)
+    let name = if is_dated(file_name) { file_name[11..].clone() } else { file_name.clone() }
+    let date = now
+    let written = matter.text("date") ?? (if is_dated(file_name) { file_name[0..10].clone() } else { "" })
+    if !written.is_empty() {
+        date = try { bloodletter.dates.parse(written)? } catch {
+            std.Malformed { .. } => fail Problem { what: "$path: $written is not a date" }
+            _ => ?
+        }
+    }
+    let layout = match matter.get("layout") {
+        .Text { value } => value.clone()
+        .Null => ""
+        .Missing => if c is .Some(collection) { collection.layout.clone() } else { "" }
+    }
+    let image: Option<str> = match matter.get("image") {
+        .Text { value } => .Some(value.clone())
+        .Null => .None
+        .Missing => s.image.clone()
+    }
+    let draft = matter.flag("draft")
+    let tags: Vec<str> = if draft { [] } else { matter.list("tags") }
+    let url = if matter.text("permalink") is .Some(p) {
+        if p.ends_with(".html") { p[0..p.len() - 5].clone() } else { p.clone() }
+    } else if c is .Some(collection) {
+        fill(collection.permalink, name, date)
+    } else {
+        page_url(path)
+    }
+    let file = if url.is_empty() { "" } else { file_for(url) }
+    let title = matter.text("title") ?? titleize(name)
+    let description = matter.text("description")
+    let listing = matter.has("paginate")
+    .Some(Page {
+        collection: if c is .Some(collection) { collection.name.clone() } else { PAGES.clone() },
+        path: path.clone(), url: move url, file: move file, title: move title,
+        date: date, image: move image, description: move description, layout: move layout,
+        tags: move tags, draft: draft, listing: listing, matter: move matter, body: move body,
+    })
+}
+
+fn is_page(name: str) -> bool { name.ends_with(".md") || name.ends_with(".html") }
+
+fn newer(a: Page, b: Page) -> Ordering {
+    let by_date = b.date.at.ns.cmp(a.date.at.ns)
+    if by_date == .Equal { b.path.cmp(a.path) } else { by_date }
+}
+
+fn load_folder(s: bloodletter.settings.Settings, c: Option<bloodletter.settings.Collection>, root: str, folder: str, now: bloodletter.dates.Moment, mut out: Vec<Page>)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Problem }
+{
+    for entry in std.sys.Fs.list("$root/src/$folder")? {
+        if entry.name.starts_with("_") || entry.name.starts_with(".") { continue }
+        if entry.kind == .Dir { load_folder(s, c, root, "$folder${entry.name}/", now, mut out)? }
+        if entry.kind != .File || !is_page(entry.name) { continue }
+        if load_page(s, c, root, "$folder${entry.name}", now)? is .Some(page) { out.push(move page) }
+    }
+}
+
+/// Every collection in the order the settings give them, then the other pages.
+pub fn load(s: bloodletter.settings.Settings, root: str, now: bloodletter.dates.Moment) -> Vec<Group>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Problem }
+{
+    let groups: Vec<Group> = []
+    for c in s.collections {
+        let pages: Vec<Page> = []
+        load_folder(s, .Some(c.clone()), root, "_${c.name}/", now, mut pages)?
+        pages.sort_by { a, b => newer(a, b) }
+        groups.push(Group { name: c.name.clone(), pages: pages })
+    }
+    let pages: Vec<Page> = []
+    load_folder(s, .None, root, "", now, mut pages)?
+    pages.sort_by { a, b => newer(a, b) }
+    pages.reverse()
+    groups.push(Group { name: PAGES.clone(), pages: pages })
+    groups
+}
+
+test "page addresses follow their folders" {
+    assert page_url("index.md") == "/"
+    assert page_url("about.md") == "/about/"
+    assert page_url("guides/index.md") == "/guides/"
+    assert page_url("guides/setup.md") == "/guides/setup/"
+}
+
+test "permalinks can only use known parts" {
+    check_permalink("/:year/:month/:day/:slug")?
+    assert (try check_permalink("/:category/:slug")) is .Err(_)
+}
+
+test "slugs keep the characters Bridgetown keeps" {
+    assert slugify("Ruby on Rails") == "ruby-on-rails"
+    assert slugify("example.com") == "example.com"
+    assert slugify("soup-review:-2025") == "soup-review-2025"
+    assert slugify("the-cook’s-notes") == "the-cook-s-notes"
+}

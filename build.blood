@@ -1,0 +1,402 @@
+namespace bloodletter.build
+
+struct Output {
+    root: str
+    out: str
+    settings: bloodletter.settings.Settings
+    templates: bloodletter.template.Set
+    run: bloodletter.template.Run
+    now: bloodletter.dates.Moment
+    /// The listing pages written so far, for the sitemap.
+    listings: Vec<str>
+}
+
+/// A page, its content and its record for templates.
+struct Entry {
+    page: bloodletter.site.Page
+    content: str
+    record: u64
+}
+
+struct Shelf {
+    name: str
+    entries: Vec<Entry>
+}
+
+fn parent(path: str) -> str {
+    let at = path.rfind("/") ?? return "."
+    path[0..at].clone()
+}
+
+/// Writes without forcing the file to disk, which `Fs.write` does and which
+/// takes most of a build's time.
+fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent(path))?
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer { std.sys.Fs.close_quiet(move file) }
+    std.sys.Fs.write_all(file, std.bytes.of_str(text).view_of())?
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? return false
+    stat.kind == .Dir
+}
+
+fn problem(what: str) -> bloodletter.site.Problem { bloodletter.site.Problem { what: what.clone() } }
+
+fn load_templates(root: str, folder: str) -> Map<str, bloodletter.template.Template>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, bloodletter.template.Bad, bloodletter.site.Problem }
+{
+    let out: Map<str, bloodletter.template.Template> = Map.new()
+    if !is_folder("$root/src/$folder") { return out }
+    for entry in std.sys.Fs.list("$root/src/$folder")? {
+        if entry.kind != .File || !entry.name.ends_with(".html") || entry.name.starts_with(".") { continue }
+        let file = "src/$folder/${entry.name}"
+        let text = std.sys.Fs.read_text("$root/$file")?
+        let parsed = try { bloodletter.template.parse(file, text)? } catch {
+            yaml.Error { msg, line, .. } => fail problem("$file, front matter line $line: $msg")
+            _ => ?
+        }
+        out.insert(bloodletter.site.stem(entry.name), parsed)
+    }
+    out
+}
+
+/// The built address of every asset in the manifest.
+fn load_assets(root: str, a: bloodletter.settings.Assets) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bloodletter.site.Problem } {
+    let out: Map<str, str> = Map.new()
+    if a.manifest.is_empty() { return out }
+    let manifest = try { std.json.Value.parse(std.sys.Fs.read_text("$root/${a.manifest}")?)? } catch {
+        std.json.Bad { .. } => fail problem("${a.manifest} is not valid JSON")
+        _ => ?
+    }
+    if manifest is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values.get(i).as_str() is .Some(file) { out.insert(keys.get(i).clone(), "${a.url}$file") }
+        }
+    }
+    out
+}
+
+/// Every JSON and YAML file in `_data`, by name.
+fn load_data(root: str, mut store: bloodletter.data.Store) -> bloodletter.data.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bloodletter.site.Problem } {
+    let r = bloodletter.data.Record.new()
+    let folder = "$root/src/_data"
+    if !is_folder(folder) { return store.add(r) }
+    for entry in std.sys.Fs.list(folder)? {
+        let json = entry.name.ends_with(".json")
+        if entry.kind != .File || !(json || entry.name.ends_with(".yml") || entry.name.ends_with(".yaml")) { continue }
+        let text = std.sys.Fs.read_text("$folder/${entry.name}")?
+        let value = try {
+            if json { store.from_json(std.json.Value.parse(text)?) } else { bloodletter.front.read(text)?.value(mut store) }
+        } catch {
+            std.json.Bad { .. } => fail problem("src/_data/${entry.name} is not valid JSON")
+            yaml.Error { msg, line, .. } => fail problem("src/_data/${entry.name} line $line: $msg")
+        }
+        r.set(bloodletter.site.stem(entry.name), value)
+    }
+    store.add(r)
+}
+
+fn load_mentions(root: str) -> Vec<bloodletter.webmentions.Mention> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bloodletter.site.Problem } {
+    let path = "$root/src/_data/webmentions.json"
+    let _ = std.sys.Fs.stat(path) ?? return []
+    try { bloodletter.webmentions.read(std.sys.Fs.read_text(path)?)? } catch {
+        std.json.Bad { .. } => fail problem("src/_data/webmentions.json is not valid JSON")
+        _ => ?
+    }
+}
+
+/// A page's own content, before any layout.
+fn content_of(p: bloodletter.site.Page) -> str fails { bloodletter.md.Unsupported } {
+    if p.path.ends_with(".html") { return p.body.trim_start() }
+    try { bloodletter.md.render(p.body)? } catch {
+        bloodletter.md.Unsupported { what } => fail bloodletter.md.Unsupported { what: "$what in ${p.path}" }
+    }
+}
+
+fn record_of(s: bloodletter.settings.Settings, p: bloodletter.site.Page, content: str, mentions: Vec<bloodletter.webmentions.Mention>, mut store: bloodletter.data.Store) -> bloodletter.data.Record
+    needs { std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let r = p.matter.record(mut store, bloodletter.data.Record.of_page())
+    r.set("title", .Text(p.title.clone()))
+    if !p.url.is_empty() || !p.matter.has("url") { r.set("url", .Text(p.url.clone())) }
+    r.set("date", .Date(p.date))
+    r.set("image", bloodletter.data.text_or_null(p.image))
+    r.set("description", bloodletter.data.text_or_null(p.description))
+    r.set("collection", .Text(p.collection.clone()))
+    r.set("layout", .Text(p.layout.clone()))
+    r.set("tags", bloodletter.data.texts(p.tags))
+    r.set("draft", .Bool(p.draft))
+    r.set("content", .Text(content.clone()))
+    let about: bloodletter.data.Value = if p.url.is_empty() { .Null } else { bloodletter.webmentions.about("${s.url}${p.url}", mentions, mut store)? }
+    r.set("webmentions", about)
+    r
+}
+
+struct Tag {
+    name: str
+    entries: Vec<u64>
+}
+
+/// Tags in the order they are first used.
+fn tags_of(shelf: Shelf) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    let at: Map<str, u64> = Map.new()
+    for i in 0..shelf.entries.len() {
+        if shelf.entries[i].page.draft { continue }
+        for raw in shelf.entries[i].page.tags {
+            for part in raw.replace(";", ",").split(",") {
+                let name = part.trim().lower()
+                if name.is_empty() { continue }
+                let n = at.get(name) ?? out.len()
+                if n == out.len() {
+                    at.insert(name.clone(), n)
+                    out.push(Tag { name: name, entries: [] })
+                }
+                if out[n].entries.is_empty() || out[n].entries[out[n].entries.len() - 1] != i { out[n].entries.push(i) }
+            }
+        }
+    }
+    out
+}
+
+fn pager_record(p: bloodletter.view.Pager, items: Vec<bloodletter.data.Value>) -> bloodletter.data.Record {
+    let r = bloodletter.data.Record.new()
+    r.set("page", .Int(p.page.to_i64()))
+    r.set("total_pages", .Int(p.total_pages.to_i64()))
+    r.set("total", .Int(p.total.to_i64()))
+    r.set("previous", bloodletter.data.text_or_null(p.previous))
+    r.set("next", bloodletter.data.text_or_null(p.next))
+    r.set("items", .List(items.clone()))
+    r
+}
+
+/// Writes one page with its layouts around it.
+fn Output.page(mut o: Output, e: Entry, title: str, url: str, pager: Option<bloodletter.view.Pager>, items: Vec<bloodletter.data.Value>)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, bloodletter.md.Unsupported, bloodletter.template.Bad, bloodletter.site.Problem }
+{
+    let p = e.page
+    let html = e.content.clone()
+    if !p.layout.is_empty() {
+        if !o.templates.layouts.contains(p.layout) { fail problem("${p.path} uses the layout ${p.layout}, but there is no src/_layouts/${p.layout}.html") }
+        let kept = o.run.store.len()
+        let outer = o.run.scope.len()
+        let page: bloodletter.data.Value = .Record(e.record)
+        let shown: bloodletter.data.Value = .Null
+        if pager is .Some(at) {
+            let r = o.run.store.copy_of(e.record)
+            r.set("title", .Text(title.clone()))
+            r.set("url", .Text(url.clone()))
+            page = o.run.store.add(r)
+            shown = o.run.store.add(pager_record(at, items))
+        }
+        o.run.scope.push(("page", page))
+        o.run.scope.push(("paginator", shown))
+        o.run.scope.push(("seo", .Text(bloodletter.seo.tags(o.settings, p, title, url, pager)?)))
+        html = o.run.page(o.templates, p.layout, e.content)?
+        o.run.scope.truncate(outer)
+        o.run.store.reset(kept)
+    }
+    write("${o.out}/${bloodletter.site.file_for(url)}", html)?
+}
+
+fn Output.pages_of(mut o: Output, e: Entry, title: str, base: str, listed: Vec<bloodletter.data.Value>, per_page: u64)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, bloodletter.md.Unsupported, bloodletter.template.Bad, bloodletter.site.Problem }
+{
+    for pager in bloodletter.view.paginate(base, listed.len(), per_page) {
+        let url = bloodletter.view.page_path(base, pager.page)
+        let items: Vec<bloodletter.data.Value> = []
+        for i in pager.from..pager.to { items.push(listed[i].clone()) }
+        o.page(e, pager.title(title), url, .Some(pager.clone()), items)?
+        o.listings.push(url)
+    }
+}
+
+fn shelf_called(shelves: Vec<Shelf>, name: str, path: str) -> u64 fails { bloodletter.site.Problem } {
+    for i in 0..shelves.len() {
+        if shelves[i].name == name { return i }
+    }
+    fail problem("$path lists $name, which is not a collection")
+}
+
+/// A page with `paginate` is written once for each page of its list. With
+/// `prototype` as well, it is written for each tag in a collection.
+fn Output.listing(mut o: Output, e: Entry, shelves: Vec<Shelf>)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, bloodletter.md.Unsupported, bloodletter.template.Bad, bloodletter.site.Problem }
+{
+    let p = e.page
+    let per_page = std.num.parse_u64(p.matter.at(["paginate", "per_page"]) ?? "10") ?? 0
+    if per_page == 0 { fail problem("${p.path}: per_page is not a number above 0") }
+    if p.matter.has("prototype") {
+        if p.matter.at(["prototype", "term"]) != .Some("tags") { fail problem("${p.path}: a prototype can only use the term tags") }
+        let shelf = shelves[shelf_called(shelves, p.matter.at(["prototype", "collection"]) ?? "", p.path)?]
+        for tag in tags_of(shelf) {
+            let listed: Vec<bloodletter.data.Value> = []
+            for i in tag.entries { listed.push(.Record(shelf.entries[i].record)) }
+            let base = p.url.replace(":term", bloodletter.site.slugify(tag.name))
+            if !base.ends_with("/") { base.push("/") }
+            o.pages_of(e, p.title.replace(":prototype-term", tag.name), base, listed, per_page)?
+        }
+        return
+    }
+    let shelf = shelves[shelf_called(shelves, p.matter.at(["paginate", "collection"]) ?? "", p.path)?]
+    o.pages_of(e, p.title, p.url, shelf.listed(), per_page)?
+}
+
+/// The records of a shelf's pages, without drafts.
+fn Shelf.listed(s: Shelf) -> Vec<bloodletter.data.Value> {
+    let out: Vec<bloodletter.data.Value> = []
+    for e in s.entries {
+        if !e.page.draft { out.push(.Record(e.record)) }
+    }
+    out
+}
+
+fn is_static(name: str) -> bool {
+    !name.starts_with("_") && !name.starts_with(".") && !name.ends_with(".md") && !name.ends_with(".html")
+}
+
+/// Whether `copy` is at least as new as `source` and the same size.
+fn is_current(source: str, copy: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made = std.sys.Fs.stat(copy) ?? return false
+    let original = std.sys.Fs.stat(source)?
+    made.len == original.len && made.modified.ns >= original.modified.ns
+}
+
+/// Copies images and other files as they are, and notes the ones the sitemap lists.
+fn copy_static(from: str, to: str, url: str, mut documents: Vec<(str, bloodletter.dates.Moment)>)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        if !is_static(entry.name) { continue }
+        let source = "$from/${entry.name}"
+        if entry.kind == .Dir {
+            copy_static(source, "$to/${entry.name}", "$url/${entry.name}", mut documents)?
+            continue
+        }
+        if !is_current(source, "$to/${entry.name}")? { let _ = std.sys.Fs.copy_file(source, "$to/${entry.name}")? }
+        if entry.name.ends_with(".pdf") {
+            documents.push(("$url/${entry.name}", bloodletter.dates.in_local(std.sys.Fs.stat(source)?.modified)?))
+        }
+    }
+}
+
+/// When each source file was last committed, or nothing outside a git checkout.
+fn commit_dates(root: str) -> Map<str, str> needs { std.sys.Process } {
+    let dates: Map<str, str> = Map.new()
+    let cmd = std.sys.command("git")
+    cmd.args = ["-c", "core.quotepath=off", "log", "--format=@%cI", "--name-only", "--no-renames", "--relative", "--", "."]
+    std.sys.in_dir(mut cmd, "$root/src")
+    let done = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return dates }
+    if done.status is .Code { code: 0 } {} else { return dates }
+    let date = ""
+    for line in done.stdout.split("\n") {
+        if line.starts_with("@") { date = line[1..].clone() } else if !line.is_empty() && !dates.contains(line) { dates.insert(line.clone(), date.clone()) }
+    }
+    dates
+}
+
+/// Names every template can use; `page`, `paginator`, `seo` and `content` are
+/// added for each page.
+fn Output.share(mut o: Output, shelves: Vec<Shelf>, preview: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bloodletter.site.Problem } {
+    let collections = bloodletter.data.Record.new()
+    for shelf in shelves { collections.set(shelf.name, .List(shelf.listed())) }
+    let site = o.settings.matter.record(mut o.run.store, bloodletter.data.Record.new())
+    site.set("url", .Text(o.settings.url.clone()))
+    site.set("host", .Text(o.settings.host.clone()))
+    let data = load_data(o.root, mut o.run.store)?
+    o.run.scope.push(("site", o.run.store.add(site)))
+    o.run.scope.push(("collections", o.run.store.add(collections)))
+    o.run.scope.push(("data", data))
+    o.run.scope.push(("now", .Date(o.now)))
+    o.run.scope.push(("preview", .Bool(preview)))
+}
+
+/// Like `run`, with any failure put into words.
+pub fn attempt(root: str, out: str, now: bloodletter.dates.Moment, preview: bool) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    try {
+        .Ok(run(root, out, now, preview)?)
+    } catch {
+        std.sys.IoError { path, .. } => .Err("cannot read or write $path")
+        std.Malformed { .. } => .Err("a file or date is malformed")
+        yaml.Error { msg, line, .. } => .Err("bloodletter.yml line $line: $msg")
+        bloodletter.md.Unsupported { what } => .Err("$what is not supported")
+        bloodletter.template.Bad { file, line, what } => .Err("$file line $line: $what")
+        bloodletter.site.Problem { what } => .Err(what.clone())
+    }
+}
+
+/// Builds the site in `root` into `out`. A preview tells templates so, which
+/// lets them leave out things like analytics.
+pub fn run(root: str, out: str, now: bloodletter.dates.Moment, preview: bool) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, yaml.Error, bloodletter.md.Unsupported, bloodletter.template.Bad, bloodletter.site.Problem }
+{
+    let settings = bloodletter.settings.load(root)?
+    let templates = bloodletter.template.Set { layouts: load_templates(root, "_layouts")?, partials: load_templates(root, "_partials")? }
+    templates.check()?
+    let mentions = load_mentions(root)?
+    let store = bloodletter.data.Store.new()
+    let shelves: Vec<Shelf> = []
+    for group in move bloodletter.site.load(settings, root, now)? {
+        let bloodletter.site.Group { name, pages } = move group
+        let entries: Vec<Entry> = []
+        for p in move pages {
+            let content = content_of(p)?
+            let r = record_of(settings, p, content, mentions, mut store)?
+            let _ = store.add(r)
+            entries.push(Entry { page: move p, content: content, record: store.len() - 1 })
+        }
+        shelves.push(Shelf { name: move name, entries: move entries })
+    }
+
+    let assets = load_assets(root, settings.assets)?
+    let o = Output {
+        root: root.clone(), out: out.clone(), settings: move settings, templates: move templates,
+        run: bloodletter.template.Run.new(move store, move assets), now: now, listings: [],
+    }
+    o.share(shelves, preview)?
+
+    let commits = commit_dates(root)
+    let resources: Vec<(str, bloodletter.dates.Moment)> = []
+    for shelf in shelves {
+        for e in shelf.entries {
+            if e.page.listing {
+                o.listing(e, shelves)?
+                continue
+            }
+            if e.page.file.is_empty() { continue }
+            o.page(e, e.page.title, e.page.url, .None, [])?
+            if e.page.draft { continue }
+            let commit = commits.get(e.page.path) ?? ""
+            resources.push((e.page.url.clone(), if commit.is_empty() { e.page.date } else { bloodletter.dates.parse(commit)? }))
+        }
+    }
+
+    let documents: Vec<(str, bloodletter.dates.Moment)> = []
+    copy_static("$root/src", out, "", mut documents)?
+    let count = o.listings.len() + resources.len()
+    let links = bloodletter.feeds.Links { resources: resources, listings: o.listings.clone(), documents: documents }
+    write("$out/sitemap.xml", bloodletter.feeds.sitemap(o.settings, now, links)?)?
+    for shelf in shelves {
+        if shelf.name != o.settings.feed { continue }
+        let posts: Vec<bloodletter.site.Page> = []
+        let contents: Vec<str> = []
+        for e in shelf.entries {
+            if e.page.draft || posts.len() == o.settings.feed_limit { continue }
+            posts.push(e.page.clone())
+            contents.push(e.content.clone())
+        }
+        write("$out/feed.xml", bloodletter.feeds.atom(o.settings, now, posts, contents)?)?
+    }
+    write("$out/robots.txt", "Sitemap: ${o.settings.url}/sitemap.xml\n")?
+    count
+}

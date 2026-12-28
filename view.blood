@@ -1,0 +1,44 @@
+namespace bloodletter.view
+
+pub struct Pager {
+    pub page: u64
+    pub total_pages: u64
+    pub total: u64
+    pub previous: Option<str>
+    pub next: Option<str>
+    /// The half-open range of listed pages shown here.
+    pub from: u64
+    pub to: u64
+}
+
+pub fn Pager.title(p: Pager, base: str) -> str {
+    if p.page == 1 { base.clone() } else { "$base (Page ${p.page})" }
+}
+
+/// The pages of a listing of `total` items whose first page is at `base`.
+pub fn paginate(base: str, total: u64, per_page: u64) -> Vec<Pager> {
+    let pages = std.num.max((total + per_page - 1) / per_page, 1)
+    let out: Vec<Pager> = []
+    for page in 1..=pages {
+        out.push(Pager {
+            page: page, total_pages: pages, total: total,
+            previous: if page == 1 { .None } else { .Some(page_path(base, page - 1)) },
+            next: if page == pages { .None } else { .Some(page_path(base, page + 1)) },
+            from: (page - 1) * per_page,
+            to: std.num.min(page * per_page, total),
+        })
+    }
+    out
+}
+
+pub fn page_path(base: str, page: u64) -> str {
+    if page == 1 { base.clone() } else { "${base}page/$page/" }
+}
+
+test "pagination covers every item once" {
+    let pages = paginate("/posts/", 92, 50)
+    assert pages.len() == 2
+    assert pages[0].to == 50 && pages[1].from == 50 && pages[1].to == 92
+    assert pages[1].previous == .Some("/posts/")
+    assert pages[0].next == .Some("/posts/page/2/")
+}

@@ -1,0 +1,543 @@
+namespace bloodletter.md
+
+@derive(Copy, Eq)
+enum Mode {
+    Full
+    /// Inside a tag whose content isn't Markdown: only nested tags are read.
+    Tags
+    /// Smart punctuation and tags only.
+    Smart
+}
+
+enum Stop {
+    Never
+    Emphasis { mark: str }
+    Bracket
+    Close { tag: str }
+}
+
+fn add_text(mut out: Vec<Node>, text: view str) {
+    if text.is_empty() { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].kind == .Text { out[n - 1].text.push(text) } else { out.push(Node { kind: .Text, text: text.to_owned() }) }
+}
+
+fn add_entity(mut out: Vec<Node>, html: str) {
+    out.push(Node { kind: .Entity, text: html.clone() })
+}
+
+fn char_len(b: u8) -> u64 {
+    if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+}
+
+fn is_punct(b: u8) -> bool {
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+fn is_quote(b: u8) -> bool {
+    b == '"' || b == '\''
+}
+
+fn opening(q: u8) -> str {
+    if q == '"' { "“" } else { "‘" }
+}
+
+fn closing(q: u8) -> str {
+    if q == '"' { "”" } else { "’" }
+}
+
+/// Reads a quote at `at`, or the character before a quote together with it.
+/// The order of the rules is kramdown's. Returns the length read.
+fn read_smart_quote(s: str, at: u64, mut out: Vec<Node>) -> u64 {
+    let c = s.byte(at)
+    let lead = if is_quote(c) { 0 } else { char_len(c) }
+    let i = at + lead
+    let q = byte_or(s, i, ' ')
+    if c == '\\' || !is_quote(q) { return 0 }
+    let next = byte_or(s, i + 1, ' ')
+    let after = byte_or(s, i + 2, ' ')
+    let before: view str = s[at..i]
+
+    if lead == 0 || is_space(c) {
+        if is_quote(next) && next != q && is_word(after) {
+            add_text(mut out, before)
+            add_entity(mut out, opening(q))
+            add_entity(mut out, opening(next))
+            return lead + 2
+        }
+    }
+    if lead == 0 {
+        if (next == '_' || next == '*') && !is_space(after) {
+            add_entity(mut out, opening(q))
+            return 1
+        }
+        if is_punct(next) && !s.matches_at(i + 2, "..") && !is_word(after) && after < 128 {
+            add_entity(mut out, closing(q))
+            return 1
+        }
+    }
+    if q == '\'' && (lead == 0 || is_space(c)) && std.text.is_ascii_digit(next) && std.text.is_ascii_digit(after) && byte_or(s, i + 3, ' ') == 's' {
+        add_text(mut out, before)
+        add_entity(mut out, "’")
+        return lead + 1
+    }
+    if lead == 0 && is_quote(next) {
+        add_text(mut out, s[i..i + 1])
+        add_entity(mut out, closing(next))
+        return 2
+    }
+    let closes = if lead == 0 {
+        is_space(next) || (next == 's' && !is_word(after))
+    } else {
+        !is_space(c) && c != '[' && c != '{' && c != '(' && c != '-'
+    }
+    add_text(mut out, before)
+    add_entity(mut out, if closes { closing(q) } else { opening(q) })
+    lead + 1
+}
+
+fn named_entity(name: str) -> Option<str> {
+    match name {
+        "amp" => .Some("&amp;")
+        "lt" => .Some("&lt;")
+        "gt" => .Some("&gt;")
+        "quot" => .Some("\"")
+        "nbsp" => .Some("\u{a0}")
+        "mdash" => .Some("—")
+        "ndash" => .Some("–")
+        "hellip" => .Some("…")
+        "lsquo" => .Some("‘")
+        "rsquo" => .Some("’")
+        "ldquo" => .Some("“")
+        "rdquo" => .Some("”")
+        "copy" => .Some("©")
+        "reg" => .Some("®")
+        "trade" => .Some("™")
+        "euro" => .Some("€")
+        "pound" => .Some("£")
+        "times" => .Some("×")
+        "middot" => .Some("·")
+        "bull" => .Some("•")
+        "deg" => .Some("°")
+        "larr" => .Some("←")
+        "rarr" => .Some("→")
+        "uarr" => .Some("↑")
+        "darr" => .Some("↓")
+        "eacute" => .Some("é")
+        _ => .None
+    }
+}
+
+fn read_entity(s: str, at: u64, mut out: Vec<Node>) -> u64 fails { Unsupported } {
+    let end = at + 1
+    if byte_or(s, end, ' ') == '#' {
+        let hex = byte_or(s, end + 1, ' ') == 'x'
+        let from = if hex { end + 2 } else { end + 1 }
+        let code: u32 = 0
+        end = from
+        while end < s.len() && end - from < 7 {
+            let b = s.byte(end)
+            let digit: u32 = if std.text.is_ascii_digit(b) { b.to_u32() - 48 } else if hex && std.text.is_ascii_hexdigit(b) { std.text.ascii_lower(b).to_u32() - 87 } else { break }
+            code = code * (if hex { 16 } else { 10 }) + digit
+            end += 1
+        }
+        if end == from || byte_or(s, end, ' ') != ';' { return 0 }
+        add_entity(mut out, escape_refs(std.text.from_scalar(code), false))
+        return end + 1 - at
+    }
+    while is_word(byte_or(s, end, ' ')) { end += 1 }
+    if end == at + 1 || byte_or(s, end, ' ') != ';' { return 0 }
+    let .Some(html) = named_entity(s[at + 1..end]) else { fail Unsupported { what: "the entity ${s[at..end + 1]}" } }
+    add_entity(mut out, html)
+    end + 1 - at
+}
+
+fn read_symbol(s: str, at: u64, mut out: Vec<Node>) -> u64 {
+    let symbols: Vec<(str, str)> = [
+        ("---", "—"), ("--", "–"), ("...", "…"), ("\\<<", "&lt;&lt;"), ("\\>>", "&gt;&gt;"),
+        ("<< ", "«\u{a0}"), (" >>", "\u{a0}»"), ("<<", "«"), (">>", "»"),
+    ]
+    for (source, html) in symbols {
+        if s.matches_at(at, source) {
+            add_entity(mut out, html)
+            return source.len()
+        }
+    }
+    0
+}
+
+/// `_` doesn't open emphasis in the middle of a word.
+fn follows_word(s: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && s.byte(i - 1) == '_' { i -= 1 }
+    if i > 0 && s.byte(i - 1) == '-' { i -= 1 }
+    i > 0 && (std.text.is_ascii_alpha(s.byte(i - 1)) || s.byte(i - 1) >= 128)
+}
+
+fn read_emphasis(mut d: Doc, s: str, at: u64, mut out: Vec<Node>) -> u64 fails { Unsupported } {
+    let c = s.byte(at)
+    let size: u64 = if byte_or(s, at + 1, ' ') == c { 2 } else { 1 }
+    let mark = s[at..at + size].clone()
+    let kind: Kind = if size == 2 { .Strong } else { .Em }
+    let next = byte_or(s, at + size, 'x')
+    if (c == '_' && follows_word(s, at)) || is_space(next) || d.within(kind) {
+        add_text(mut out, mark)
+        return size
+    }
+    let node = Node { kind: kind }
+    let end = at + size
+    if parse_spans(mut d, s, mut end, kind, .Full, Stop.Emphasis { mark: mark.clone() }, mut node.children)? {
+        out.push(node)
+        return end + size - at
+    }
+    if size == 2 && d.stack[d.stack.len() - 1] != .Em {
+        let single = Node { kind: .Em }
+        end = at + 1
+        if parse_spans(mut d, s, mut end, .Em, .Full, Stop.Emphasis { mark: mark[0..1].clone() }, mut single.children)? {
+            out.push(single)
+            return end + 1 - at
+        }
+    }
+    add_text(mut out, mark)
+    size
+}
+
+fn read_code_span(s: str, at: u64, mut out: Vec<Node>) -> u64 {
+    let from = at
+    while byte_or(s, from, ' ') == '`' { from += 1 }
+    let size = from - at
+    let mark = s[at..from].clone()
+    let opens_word = at == 0 || is_space(s.byte(at - 1))
+    let close = s.find_from(mark, from) ?? s.len()
+    if close == s.len() || (size == 1 && opens_word && is_space(byte_or(s, from, 'x'))) {
+        add_text(mut out, mark)
+        return size
+    }
+    let text = s[from..close].clone()
+    if size > 1 {
+        if text.starts_with(" ") { text = text[1..].clone() }
+        if text.ends_with(" ") { text = text[0..text.len() - 1].clone() }
+    }
+    out.push(Node { kind: .CodeSpan, text: text })
+    close + size - at
+}
+
+fn read_autolink(s: str, at: u64, mut out: Vec<Node>) -> u64 {
+    let close = s.find_from(">", at) ?? return 0
+    let inner = s[at + 1..close].clone()
+    if inner.contains("\n") || inner.is_empty() { return 0 }
+    let href = ""
+    for scheme in ["mailto:", "https:", "http:", "ftps:", "ftp:"] {
+        if inner.starts_with(scheme) && inner.len() > scheme.len() { href = inner.clone() }
+    }
+    if href.is_empty() {
+        let address = inner.contains("@")
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b >= 128 || b == '-' || b == '_' || b == '.' || b == '@') { address = false }
+        }
+        if !address { return 0 }
+        href = "mailto:$inner"
+    }
+    let shown = if inner.starts_with("mailto:") { inner[7..].clone() } else { inner.clone() }
+    let node = Node { kind: .Link, attrs: [("href", href)] }
+    add_text(mut node.children, shown)
+    out.push(node)
+    close + 1 - at
+}
+
+fn read_tag(mut d: Doc, s: str, at: u64, mode: Mode, mut out: Vec<Node>) -> u64 fails { Unsupported } {
+    if scan_comment(s, at) is .Some(end) {
+        out.push(Node { kind: .Comment, text: s[at..end].clone(), span: true })
+        return end - at
+    }
+    if s.matches_at(at, "<![CDATA[") { fail Unsupported { what: "CDATA" } }
+    if scan_close(s, at) is .Some(c) {
+        add_text(mut out, s[at..c.1])
+        return c.1 - at
+    }
+    let tag = scan_tag(s, at)
+    let .Some(t) = tag else { return 0 }
+    if listed(BLOCK_TAGS, t.name) {
+        add_text(mut out, s[at..t.end])
+        return t.end - at
+    }
+    refuse_markdown_attr(t)?
+    let Tag { name, attrs, closed, end } = move t
+    for (_, value) in mut attrs { value = value.replace("\n", " ") }
+    let node = Node { kind: .Html, text: name.clone(), attrs: attrs, closed: closed, span: true }
+    let pos = end
+    if !closed && !listed(VOID_TAGS, name) {
+        let inner = if mode == .Tags || !is_parsed_tag(name) { Mode.Tags } else { mode }
+        if parse_spans(mut d, s, mut pos, .Html, inner, Stop.Close { tag: name.clone() }, mut node.children)? {
+            if scan_close(s, pos) is .Some(c) { pos = c.1 }
+        }
+    }
+    out.push(node)
+    pos - at
+}
+
+fn link_id(name: str) -> str {
+    bloodletter.text.squish(name).lower()
+}
+
+fn is_escapable(b: u8) -> bool {
+    match b {
+        '\\' | '.' | '*' | '_' | '+' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' => true
+        '#' | '!' | ':' | '|' | '"' | '\'' | '$' | '=' | '-' | '~' => true
+        _ => false
+    }
+}
+
+fn unescape(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) == '\\' && is_escapable(s.byte(i + 1)) && s.byte(i + 1) != '~' {
+            out.push(s[from..i])
+            from = i + 1
+            i += 1
+        }
+        i += 1
+    }
+    out.push(s[from..])
+    out
+}
+
+struct Target {
+    url: str
+    title: Option<str>
+    end: u64
+}
+
+/// The `(url "title")` part of a link, starting at the bracket.
+fn read_target(s: str, at: u64) -> Option<Target> {
+    let i = at
+    let url = ""
+    if s.matches_at(at, "(<") {
+        let close = s.find_from(">", at) ?? return .None
+        url = s[at + 2..close].clone()
+        i = close + 1
+        if byte_or(s, i, ' ') == ')' { return .Some(Target { url: url, title: .None, end: i + 1 }) }
+    } else {
+        let depth: u64 = 0
+        loop {
+            if i >= s.len() { return .None }
+            let b = s.byte(i)
+            i += 1
+            if b == '(' { depth += 1 }
+            if b == ')' {
+                depth -= 1
+                if depth == 0 { return .Some(Target { url: s[at + 1..i - 1].trim(), title: .None, end: i }) }
+            }
+            if is_space(b) && is_quote(byte_or(s, i, ' ')) { break }
+        }
+        url = s[at + 1..i - 1].trim()
+    }
+    i = skip_space(s, i)
+    let q = byte_or(s, i, ' ')
+    if !is_quote(q) { return .None }
+    for j in i + 2..s.len() {
+        if s.byte(j) == q {
+            let end = skip_space(s, j + 1)
+            if byte_or(s, end, ' ') == ')' { return .Some(Target { url: url, title: .Some(s[i + 1..j].clone()), end: end + 1 }) }
+        }
+    }
+    .None
+}
+
+/// The `[id]` part of a reference link, or the link's own text as the id.
+fn read_reference(d: Doc, s: str, at: u64, text: str) -> Option<Target> {
+    let i = skip_space(s, at)
+    let id = text.clone()
+    let end = at
+    if byte_or(s, i, ' ') == '[' {
+        let close = s.find_from("]", i) ?? return .None
+        if close > i + 1 { id = s[i + 1..close].clone() }
+        end = close + 1
+    }
+    if end == at && byte_or(s, at, ' ') == '(' { return .None }
+    let .Some(def) = d.links.get_view(link_id(id)) else { return .None }
+    .Some(Target { url: def.url.clone(), title: def.title.clone(), end: end })
+}
+
+fn read_link(mut d: Doc, s: str, at: u64, mut out: Vec<Node>) -> u64 fails { Unsupported } {
+    let image = s.byte(at) == '!'
+    let size: u64 = if image { 2 } else { 1 }
+    let mark = s[at..at + size].clone()
+    if !image && (d.within(.Link) || d.within(.Image)) {
+        add_text(mut out, mark)
+        return size
+    }
+    let node = Node { kind: if image { .Image } else { .Link } }
+    let end = at + size
+    if !parse_spans(mut d, s, mut end, node.kind, .Full, .Bracket, mut node.children)? {
+        add_text(mut out, mark)
+        return size
+    }
+    let alt = unescape(s[at + size..end])
+    end += 1
+    let target = read_reference(d, s, end, alt)
+    let next = skip_space(s, end)
+    if target is .None && byte_or(s, end, ' ') == '(' && byte_or(s, next, ' ') != '[' { target = read_target(s, end) }
+    let .Some(t) = target else {
+        add_text(mut out, mark)
+        return size
+    }
+    node.attrs.push((if image { "src" } else { "href" }, t.url.clone()))
+    if image {
+        node.attrs.push(("alt", alt))
+        node.children.clear()
+    }
+    if t.title is .Some(title) { node.attrs.push(("title", title.clone())) }
+    out.push(node)
+    t.end - at
+}
+
+fn is_delimiter(s: str, at: u64, strike: bool) -> bool {
+    if strike { s.matches_at(at, "~~") } else { s.matches_at(at, "==") || s.matches_at(at, "::") }
+}
+
+fn hugs_delimiter(b: u8, strike: bool) -> bool {
+    !is_space(b) && (if strike { b != '~' } else { b != '=' && b != ':' })
+}
+
+/// `~~struck~~`, or `==marked==` and `::marked::`: the end of the closing mark.
+fn delimited_end(s: str, at: u64, strike: bool) -> Option<u64> {
+    if !is_delimiter(s, at, strike) { return .None }
+    let from = at + 2
+    while !strike && is_delimiter(s, from, strike) { from += 2 }
+    if !hugs_delimiter(byte_or(s, from, ' '), strike) { return .None }
+    for i in from + 1..s.len() {
+        if is_delimiter(s, i, strike) && hugs_delimiter(s.byte(i - 1), strike) {
+            let end = i + 2
+            while !strike && is_delimiter(s, end, strike) { end += 2 }
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+fn read_delimited(mut d: Doc, s: str, at: u64, mut out: Vec<Node>) -> u64 fails { Unsupported } {
+    let strike = s.byte(at) == '~'
+    let .Some(end) = delimited_end(s, at, strike) else { return 0 }
+    let node = Node { kind: .Html, text: if strike { "del" } else { "mark" }, span: true }
+    let outer = std.mem.replace(mut d.stack, [])
+    let pos: u64 = 0
+    let _ = parse_spans(mut d, s[at + 2..end - 2], mut pos, .Html, .Full, .Never, mut node.children)?
+    d.stack = outer
+    out.push(node)
+    end - at
+}
+
+fn read_footnote_mark(d: Doc, s: str, at: u64, mut out: Vec<Node>) -> u64 {
+    if !s.matches_at(at, "[^") { return 0 }
+    let end = at + 2
+    while is_word(byte_or(s, end, ' ')) || byte_or(s, end, ' ') == '-' { end += 1 }
+    if end == at + 2 || byte_or(s, end, ' ') != ']' { return 0 }
+    let name = s[at + 2..end].clone()
+    if d.notes.contains(name) {
+        out.push(Node { kind: .Footnote, text: name })
+    } else {
+        add_text(mut out, s[at..end + 1])
+    }
+    end + 1 - at
+}
+
+/// Reads one construct at `at` and returns its length, or 0 for plain text.
+fn read_span(mut d: Doc, s: str, at: u64, mode: Mode, mut out: Vec<Node>) -> u64 fails { Unsupported } {
+    let c = s.byte(at)
+    let next = byte_or(s, at + 1, ' ')
+    if mode == .Tags { return if c == '<' { read_tag(mut d, s, at, mode, mut out)? } else { 0 } }
+    if mode == .Full {
+        if c == '*' || c == '_' { return read_emphasis(mut d, s, at, mut out)? }
+        if c == '`' { return read_code_span(s, at, mut out) }
+        if c == '<' {
+            let n = read_autolink(s, at, mut out)
+            if n > 0 { return n }
+        }
+    }
+    if c == '<' {
+        let n = read_tag(mut d, s, at, mode, mut out)?
+        if n > 0 { return n }
+    }
+    if mode == .Full {
+        let n = read_footnote_mark(d, s, at, mut out)
+        if n > 0 { return n }
+        let opens = if c == '!' && next == '[' { at + 2 } else if c == '[' { at + 1 } else { 0 }
+        if opens > 0 && byte_or(s, opens, '^') != '^' { return read_link(mut d, s, at, mut out)? }
+    }
+    let quote = read_smart_quote(s, at, mut out)
+    if quote > 0 { return quote }
+    if mode == .Full {
+        if s.matches_at(at, "$$$$") && s[at + 2..].contains("$$$$") { fail Unsupported { what: "maths" } }
+        if s.matches_at(at, "{:") && s[at..].contains("}") { fail Unsupported { what: "an attribute list" } }
+    }
+    if c == '&' {
+        let n = read_entity(s, at, mut out)?
+        if n > 0 { return n }
+    }
+    let symbol = read_symbol(s, at, mut out)
+    if symbol > 0 || mode == .Smart { return symbol }
+    if s.matches_at(at, "  \n") || s.matches_at(at, "\\\\\n") {
+        out.push(Node { kind: .Break })
+        return 2
+    }
+    if c == '\\' && next == '\n' {
+        out.push(Node { kind: .Break })
+        return 1
+    }
+    if c == '\\' && is_escapable(next) {
+        add_text(mut out, s[at + 1..at + 2])
+        return 2
+    }
+    if c == '~' || c == '=' || c == ':' { return read_delimited(mut d, s, at, mut out)? }
+    0
+}
+
+/// Whether the text at `at` ends the current span. `depth` counts brackets.
+fn stops_at(s: str, at: u64, stop: Stop, mut depth: u64, out: Vec<Node>) -> bool {
+    match stop {
+        .Never => false
+        .Emphasis { mark } => {
+            if !s.matches_at(at, mark) || out.is_empty() || is_space(byte_or(s, at - 1, ' ')) { return false }
+            let c = mark.byte(0)
+            let after = byte_or(s, at + mark.len(), ' ')
+            if mark.len() == 1 && after == c && byte_or(s, at + 2, ' ') != c { return false }
+            c != '_' || !(std.text.is_ascii_alnum(after) || after >= 128)
+        }
+        .Bracket => {
+            let c = s.byte(at)
+            if c == ']' { depth -= 1 } else if c == '[' || (c == '!' && byte_or(s, at + 1, ' ') == '[') { depth += 1 } else { return false }
+            let images: u64 = 0
+            for n in out {
+                if n.kind == .Image { images += 1 }
+            }
+            depth == images
+        }
+        .Close { tag } => if scan_close(s, at) is .Some(c) { c.0 == tag } else { false }
+    }
+}
+
+/// Reads spans from `at` into `out`. Returns whether `stop` was found, leaving
+/// `at` on it.
+fn parse_spans(mut d: Doc, s: str, mut at: u64, kind: Kind, mode: Mode, stop: Stop, mut out: Vec<Node>) -> bool fails { Unsupported } {
+    d.stack.push(kind)
+    let depth: u64 = 1
+    let found = false
+    while at < s.len() {
+        if stops_at(s, at, stop, mut depth, out) {
+            found = true
+            break
+        }
+        let n = read_span(mut d, s, at, mode, mut out)?
+        if n == 0 {
+            n = char_len(s.byte(at))
+            add_text(mut out, s[at..at + n])
+        }
+        at += n
+    }
+    d.stack.truncate(d.stack.len() - 1)
+    found
+}

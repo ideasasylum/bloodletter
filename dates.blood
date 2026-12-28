@@ -1,0 +1,112 @@
+namespace bloodletter.dates
+
+const SECOND_NS: i64 = 1000000000
+
+/// An instant, and the zone offset in seconds it is displayed in.
+@derive(Copy, Eq)
+pub struct Moment {
+    pub at: std.time.Timestamp
+    pub offset: i64
+}
+
+/// `secs` is what a clock with the given offset reads, in seconds past the epoch.
+fn with_offset(secs: i64, offset: i64) -> Moment {
+    Moment { at: std.time.Timestamp { ns: (secs - offset) * SECOND_NS }, offset: offset }
+}
+
+fn from_local(secs: i64) -> Moment needs { std.sys.Clock } fails { std.sys.IoError } {
+    let guess = std.sys.Clock.zone_offset(std.time.Timestamp { ns: secs * SECOND_NS })?
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: (secs - guess) * SECOND_NS })?
+    with_offset(secs, offset)
+}
+
+pub fn in_local(at: std.time.Timestamp) -> Moment needs { std.sys.Clock } fails { std.sys.IoError } {
+    Moment { at: at, offset: std.sys.Clock.zone_offset(at)? }
+}
+
+fn digits(s: str, from: u64, to: u64) -> i64 fails { std.Malformed } {
+    if to > s.len() { fail std.Malformed { at: 0 } }
+    let n: i64 = 0
+    for i in from..to {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { fail std.Malformed { at: 0 } }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    n
+}
+
+/// Reads the date forms used in front matter: a year, `YYYY-MM-DD`, or a date
+/// with a time, optional fraction and optional zone. Ruby's YAML only treats a
+/// time with seconds as a timestamp, which keeps its own zone (UTC if it has
+/// none). Bridgetown parses the other forms itself and converts them to local.
+pub fn parse(raw: str) -> Moment needs { std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let s = raw.trim()
+    if s.len() == 4 {
+        let year = digits(s, 0, 4)?
+        return from_local(std.time.days_from_civil(std.time.date(year.to_i32(), 1, 1)?) * 86400)?
+    }
+    if s.len() < 10 { fail std.Malformed { at: 0 } }
+    let day = std.time.parse_date(s[0..10])?
+    if s.len() == 10 { return from_local(std.time.days_from_civil(day) * 86400)? }
+
+    let hour = digits(s, 11, 13)?
+    let minute = digits(s, 14, 16)?
+    let secs = std.time.days_from_civil(day) * 86400 + hour * 3600 + minute * 60
+    let at: u64 = 16
+    let has_seconds = s.len() > 16 && s.byte(16) == ':'
+    if has_seconds {
+        secs += digits(s, 17, 19)?
+        at = 19
+        if at < s.len() && s.byte(at) == '.' {
+            at += 1
+            while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' { at += 1 }
+        }
+    }
+    let zone = s[at..].trim()
+    if zone.is_empty() {
+        if has_seconds { return with_offset(secs, 0) }
+        return from_local(secs)?
+    }
+    if zone == "Z" { return with_offset(secs, 0) }
+    if zone == "UTC" { return in_local(with_offset(secs, 0).at)? }
+    if zone.len() != 6 { fail std.Malformed { at: 0 } }
+    let offset = digits(zone, 1, 3)? * 3600 + digits(zone, 4, 6)? * 60
+    if zone.starts_with("-") { offset = 0 - offset }
+    let moment = with_offset(secs, offset)
+    if has_seconds { moment } else { in_local(moment.at)? }
+}
+
+/// Formats like `strftime`, including `%-d` for a day with no leading zero.
+pub fn Moment.format(m: Moment, fmt: str) -> str {
+    let civil = std.time.at_offset(m.at, m.offset)
+    let day = std.time.format_civil(civil, "%d")
+    if day.starts_with("0") { day = day[1..].clone() }
+    std.time.format_civil(civil, fmt.replace("%-d", day))
+}
+
+fn two(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Like `parse`, but a time without a zone is local.
+pub fn parse_stamp(raw: str) -> Moment needs { std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let m = parse(raw)?
+    let s = raw.trim()
+    if s.len() < 19 || s.ends_with("Z") || s[19..].contains("+") || s[19..].contains("-") { return m }
+    from_local(m.at.ns / SECOND_NS)?
+}
+
+fn zone(offset: i64) -> str {
+    let size = if offset < 0 { 0 - offset } else { offset }
+    "${if offset < 0 { "-" } else { "+" }}${two(size / 3600)}:${two(size % 3600 / 60)}"
+}
+
+/// ISO 8601 in the moment's own zone.
+pub fn Moment.iso8601(m: Moment, zulu: bool) -> str {
+    "${m.format("%Y-%m-%dT%H:%M:%S")}${if zulu { "Z" } else { zone(m.offset) }}"
+}
+
+/// ISO 8601 in the local zone, like Ruby's `localtime.xmlschema`.
+pub fn Moment.xmlschema(m: Moment) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    in_local(m.at)?.iso8601(false)
+}

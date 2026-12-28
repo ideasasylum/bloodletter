@@ -1,0 +1,207 @@
+/// The values templates can see.
+namespace bloodletter.data
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Text(str)
+    Date(bloodletter.dates.Moment)
+    List(Vec<Value>)
+    /// A position in `Store.records`, so passing a record around stays cheap.
+    Record(u64)
+}
+
+pub struct Record {
+    priv keys: Vec<str>
+    priv values: Vec<Value>
+    /// A page, whose fields may be missing if some other page has them.
+    priv page: bool
+}
+
+pub struct Store {
+    priv records: Vec<Record>
+    priv page_fields: Set<str>
+}
+
+pub fn Store.new() -> Store {
+    Store { records: [], page_fields: Set.new() }
+}
+
+pub fn Record.new() -> Record {
+    Record { keys: [], values: [], page: false }
+}
+
+pub fn Record.of_page() -> Record {
+    Record { keys: [], values: [], page: true }
+}
+
+/// Sets a field, replacing any earlier value.
+pub fn Record.set(mut r: Record, key: str, move value: Value) {
+    for i in 0..r.keys.len() {
+        if r.keys[i] == key {
+            r.values[i] = value
+            return
+        }
+    }
+    r.keys.push(key.clone())
+    r.values.push(value)
+}
+
+pub fn Store.add(mut s: Store, move r: Record) -> Value {
+    if r.page {
+        for key in r.keys { s.page_fields.insert(key.clone()) }
+    }
+    s.records.push(r)
+    .Record(s.records.len() - 1)
+}
+
+pub fn Store.len(s: Store) -> u64 { s.records.len() }
+
+/// Forgets the records added since `len` was taken.
+pub fn Store.reset(mut s: Store, len: u64) { s.records.truncate(len) }
+
+pub fn Store.copy_of(s: Store, record: u64) -> Record { s.records[record].clone() }
+
+/// The field, or nothing if no such field exists.
+pub fn Store.field(s: Store, record: u64, key: str) -> Option<Value> {
+    let r = s.records[record]
+    for i in 0..r.keys.len() {
+        if r.keys[i] == key { return .Some(r.values[i].clone()) }
+    }
+    if r.page && s.page_fields.contains(key) { .Some(.Null) } else { .None }
+}
+
+pub fn Store.fields(s: Store, record: u64) -> str { std.text.join(s.records[record].keys, ", ") }
+
+pub fn text_or_null(text: Option<str>) -> Value {
+    if text is .Some(t) { .Text(t.clone()) } else { .Null }
+}
+
+pub fn texts(items: Vec<str>) -> Value {
+    let out: Vec<Value> = []
+    for item in items { out.push(.Text(item.clone())) }
+    .List(out)
+}
+
+pub fn Store.from_json(mut s: Store, v: std.json.Value) -> Value {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Number { .. } => if v.as_i64() is .Some(n) { .Int(n) } else { .Text(v.encode()) }
+        .Str { value } => .Text(value.clone())
+        .List { items } => {
+            let out: Vec<Value> = []
+            for i in 0..items.len() { out.push(s.from_json(items.get(i))) }
+            .List(out)
+        }
+        .Object { keys, values } => {
+            let r = Record.new()
+            for i in 0..keys.len() { r.set(keys.get(i), s.from_json(values.get(i))) }
+            s.add(r)
+        }
+    }
+}
+
+fn scalar(doc: yaml.Doc, node: yaml.NodeId) -> Value {
+    if doc.is_null(node) { return .Null }
+    let text = doc.as_str(node) ?? ""
+    if doc.scalar_style(node) is .Plain {
+        if text == "true" || text == "false" { return .Bool(text == "true") }
+        if doc.as_i64(node) is .Some(n) && "$n" == text { return .Int(n) }
+    }
+    .Text(text)
+}
+
+pub fn Store.from_yaml(mut s: Store, doc: yaml.Doc, node: yaml.NodeId) -> Value {
+    match doc.kind(node) {
+        .Seq => {
+            let out: Vec<Value> = []
+            for i in 0..doc.child_count(node) {
+                if doc.at(node, i) is .Some(item) { out.push(s.from_yaml(doc, item)) }
+            }
+            .List(out)
+        }
+        .Map => {
+            let r = Record.new()
+            for (key, value) in bloodletter.front.entries(doc, node) { r.set(key, s.from_yaml(doc, value)) }
+            s.add(r)
+        }
+        _ => scalar(doc, node)
+    }
+}
+
+/// Nothing, false, blank text and empty lists count as false.
+pub fn Value.truthy(v: Value) -> bool {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Text(t) => !t.trim().is_empty()
+        .List(items) => !items.is_empty()
+        _ => true
+    }
+}
+
+pub fn same(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Int(x) => if b is .Int(y) { x == y } else { false }
+        .Text(x) => if b is .Text(y) { x == y } else { false }
+        .Date(x) => if b is .Date(y) { x == y } else { false }
+        .Record(x) => if b is .Record(y) { x == y } else { false }
+        .List(_) => false
+    }
+}
+
+/// What a value is called in error messages.
+pub fn Value.kind(v: Value) -> str {
+    match v {
+        .Null => "nothing"
+        .Bool(_) => "true or false"
+        .Int(_) => "a number"
+        .Text(_) => "text"
+        .Date(_) => "a date"
+        .List(_) => "a list"
+        .Record(_) => "a record"
+    }
+}
+
+/// JSON that is also safe inside a `<script>` element.
+pub fn Store.to_json(s: Store, v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Text(t) => std.json.encode(t).replace("<", "\\u003c")
+        .Date(d) => "\"${d.iso8601(false)}\""
+        .List(items) => {
+            let out: Vec<str> = []
+            for item in items { out.push(s.to_json(item)) }
+            "[${std.text.join(out, ",")}]"
+        }
+        .Record(at) => {
+            let r = s.records[at]
+            let out: Vec<str> = []
+            for i in 0..r.keys.len() { out.push("${s.to_json(.Text(r.keys[i].clone()))}:${s.to_json(r.values[i])}") }
+            "{${std.text.join(out, ",")}}"
+        }
+    }
+}
+
+test "a field only other pages have is empty, and one no page has is missing" {
+    let s = Store.new()
+    let a = Record.of_page()
+    a.set("title", .Text("A"))
+    let _ = s.add(a)
+    let b = Record.of_page()
+    b.set("app_url", .Text("https://example.com"))
+    let _ = s.add(b)
+    assert s.field(0, "app_url") is .Some(.Null)
+    assert s.field(0, "titel") is .None
+}
+
+test "JSON cannot close a script element" {
+    let s = Store.new()
+    assert s.to_json(.List([.Text("</script>"), .Int(2)])) == "[\"\\u003c/script>\",2]"
+}

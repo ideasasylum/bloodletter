@@ -1,0 +1,6 @@
+Package {
+    name: "webmentions"
+    version: "0.1.0"
+    entry: "webmentions.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

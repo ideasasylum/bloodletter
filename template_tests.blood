@@ -1,0 +1,78 @@
+namespace bloodletter.template
+
+priv fn show(source: str) -> str needs { std.sys.Clock } fails { Bad, yaml.Error, std.sys.IoError } {
+    let store = bloodletter.data.Store.new()
+    let page = bloodletter.data.Record.of_page()
+    page.set("title", .Text("Cats & \"dogs\""))
+    page.set("image", .Null)
+    page.set("tags", bloodletter.data.texts(["ruby", "blood"]))
+    page.set("date", .Date(bloodletter.dates.parse("2026-08-05 10:00:00 +00:00") ?? return ""))
+    page.set("count", .Int(12345))
+    let r = Run.new(move store, Map.new())
+    let value = r.store.add(page)
+    r.scope.push(("page", value))
+    let set = Set { layouts: Map.new(), partials: Map.new() }
+    set.partials.insert("tag", parse("tag.html", "<b>{{ name }}</b>\n")?)
+    set.layouts.insert("test", parse("test.html", source)?)
+    set.check()?
+    r.page(set, "test", "<p>Hi</p>")?
+}
+
+priv fn problem(source: str) -> str needs { std.sys.Clock } {
+    try { show(source)? } catch {
+        Bad { file, line, what } => "$file:$line $what"
+        yaml.Error { msg, .. } => msg.clone()
+        std.sys.IoError { path, .. } => path.clone()
+    }
+}
+
+test "values are escaped unless marked raw" {
+    provide { std.sys.Clock.Fixed } {
+        assert show("{{ page.title }}")? == "Cats &amp; &quot;dogs&quot;"
+        assert show("{{ content | raw }}")? == "<p>Hi</p>"
+    }
+}
+
+test "tags on their own line leave no blank line" {
+    provide { std.sys.Clock.Fixed } {
+        assert show("a\n  {% if page.title %}\n  b\n  {% endif %}\nc\n")? == "a\n  b\nc\n"
+        assert show("a{# note #}b\n{# note #}\nc")? == "ab\nc"
+    }
+}
+
+test "conditions" {
+    provide { std.sys.Clock.Fixed } {
+        assert show("{% if page.image %}a{% elif page.tags %}b{% else %}c{% endif %}")? == "b"
+        assert show("{% if not page.image and page.title != \"x\" %}yes{% endif %}")? == "yes"
+        assert show("{% if page.tags | size > 1 %}many{% endif %}")? == "many"
+        assert show("{{ page.image or \"none\" }}")? == "none"
+    }
+}
+
+test "loops and partials" {
+    provide { std.sys.Clock.Fixed } {
+        assert show("{% for t in page.tags %}{{ loop.index }}{{ t }}{% if not loop.last %}, {% endif %}{% endfor %}")? == "1ruby, 2blood"
+        assert show("{% for t in page.tags | drop: 1 %}\n{% include \"tag\" name=t %}\n{% endfor %}\n")? == "<b>blood</b>\n"
+    }
+}
+
+test "filters" {
+    provide { std.sys.Clock.Fixed } {
+        assert show("{{ page.date | date: \"%-d %B %Y\" }}")? == "5 August 2026"
+        assert show("{{ page.count | number }} {{ page.tags | join: \" · \" }}")? == "12,345 ruby · blood"
+        assert show("{{ page.tags | json | raw }}")? == "[\"ruby\",\"blood\"]"
+        assert show("{{ content | first_paragraph | raw }}")? == "<p>Hi</p>"
+    }
+}
+
+test "mistakes name the file and line" {
+    provide { std.sys.Clock.Fixed } {
+        assert problem("a\n{{ page.titel }}").starts_with("test.html:2 page has no field called titel")
+        assert problem("---\nlayout:\n---\n\n{{ nope }}") == "test.html:5 there is nothing called nope here"
+        assert problem("{{ page.title | shout }}") == "test.html:1 there is no filter called shout"
+        assert problem("\n{% if page.title %}") == "test.html:2 this block is missing its endif"
+        assert problem("{% include \"nope\" %}") == "test.html:1 there is no partial called nope"
+        assert problem("{{ page.date }}").contains("needs a format")
+        assert problem("{{ page.title") == "test.html:1 a tag is never closed with }}"
+    }
+}
