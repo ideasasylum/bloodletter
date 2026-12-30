@@ -1,0 +1,53 @@
+/// Addresses of a site's standard.site records (https://standard.site). A build
+/// only links to them; the `bl-atproto` program publishes them.
+namespace bloodletter.atproto
+
+pub const PUBLICATION: str = "site.standard.publication"
+pub const DOCUMENT: str = "site.standard.document"
+
+const DIGITS: str = "234567abcdefghijklmnopqrstuvwxyz"
+const DAY_US: u64 = 86400000000
+
+/// Record keys have to be TIDs (https://atproto.com/specs/tid): a time in
+/// microseconds, then 10 bits to avoid clashes. The day is the page's own and
+/// the rest is a hash of its URL, so the key never needs to be saved.
+fn record_key(url: str, day: u64) -> str {
+    let hash = std.bytes.load_u64_be(std.crypto.sha256(std.bytes.of_str(url)), 0)
+    let bits = ((day * DAY_US + (hash >> 10) % DAY_US) << 10) | (hash & 1023)
+    let key = ""
+    for i in 0..13 {
+        let digit = (bits >> (60 - i * 5)) & 31
+        key.push(DIGITS[digit..digit + 1])
+    }
+    key
+}
+
+/// The key of the site's own record. It has no date, so it counts from day 0.
+pub fn publication_key(s: bloodletter.settings.Settings) -> str { record_key(s.url, 0) }
+
+pub fn publication_uri(s: bloodletter.settings.Settings) -> Option<str> {
+    if s.atproto.did.is_empty() { .None } else { .Some("at://${s.atproto.did}/$PUBLICATION/${publication_key(s)}") }
+}
+
+/// The key of a page's record, or nothing if it doesn't have one.
+pub fn document_key(s: bloodletter.settings.Settings, p: bloodletter.site.Page) -> Option<str> {
+    if s.atproto.did.is_empty() || p.collection != s.atproto.collection { return .None }
+    if p.draft || p.listing || p.url.is_empty() { return .None }
+    let day = p.date.format("%Y-%m-%d")
+    if day.cmp(s.atproto.since) == .Less { return .None }
+    let date = std.time.parse_date(day) ?? return .None
+    .Some(record_key(bloodletter.text.encode_url(p.url), std.num.max(std.time.days_from_civil(date), 0).to_u64()))
+}
+
+pub fn document_uri(s: bloodletter.settings.Settings, p: bloodletter.site.Page) -> Option<str> {
+    let key = document_key(s, p)?
+    .Some("at://${s.atproto.did}/$DOCUMENT/$key")
+}
+
+test "record keys are TIDs that stay the same" {
+    let key = record_key("/2026/08/19/the-point", 20684)
+    assert key.len() == 13
+    assert key == record_key("/2026/08/19/the-point", 20684)
+    assert key != record_key("/2026/08/19/the-pint", 20684)
+    assert record_key("/a", 20684).cmp(record_key("/a", 20685)) == .Less
+}

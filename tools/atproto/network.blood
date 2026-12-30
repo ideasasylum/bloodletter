@@ -1,0 +1,71 @@
+namespace atproto
+
+pub struct Request {
+    pub url: str
+    /// Sent as a POST when there is a content type, and a GET otherwise.
+    pub content_type: str
+    pub body: Vec<u8>
+    /// The session token, or empty.
+    pub token: str
+}
+
+pub struct Reply {
+    pub status: u64
+    pub body: str
+}
+
+/// Something that stopped the records being published, in words for the site's author.
+pub struct Problem {
+    pub what: str
+}
+
+pub service Network default Curl {
+    fn send(r: Request) -> Reply fails { Problem }
+}
+
+/// The token comes from the environment and the body from stdin, which keeps
+/// both out of the process list.
+const SCRIPT: str = """
+if [ -n "$$ATPROTO_TOKEN" ]; then
+  exec curl "$$@" --header @/dev/fd/3 3<<END
+authorization: Bearer $$ATPROTO_TOKEN
+END
+fi
+exec curl "$$@"
+"""
+
+fn unreachable(url: str) -> Problem {
+    let host = url.replace("https://", "")
+    Problem { what: "could not reach ${host[0..host.find("/") ?? host.len()]}" }
+}
+
+/// curl makes the requests because Blood's TLS has not been audited.
+fn curl(r: Request) -> Reply needs { std.sys.Process, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    cmd.args = [
+        "-c", SCRIPT, "bl-atproto", "-sS", "--proto", "=https", "--connect-timeout", "5", "--max-time", "30",
+        "--user-agent", "bl-atproto", "--write-out", "\n%{http_code}", "--url", r.url.clone(),
+    ]
+    if !r.content_type.is_empty() {
+        for arg in ["--header", "content-type: ${r.content_type}", "--data-binary", "@-"] { cmd.args.push(arg.clone()) }
+    }
+    cmd.env = .Some(["PATH=${std.sys.Env.var("PATH") ?? ""}", "ATPROTO_TOKEN=${r.token}"])
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options)?
+    let sent = try child.write_all(r.body.view_of())
+    child.close_stdin()
+    let done = child.close()?
+    if sent is .Err(_) { fail unreachable(r.url) }
+    if done.status is .Code { code: 0 } {} else { fail unreachable(r.url) }
+    let at = done.stdout.rfind("\n") ?? fail unreachable(r.url)
+    Reply { status: std.num.parse_u64(done.stdout[at + 1..]) ?? 0, body: done.stdout[0..at].clone() }
+}
+
+pub layer Curl: Network needs { std.sys.Process, std.sys.Env } {
+    fn send(r: Request) -> Reply fails { Problem } {
+        try { curl(r)? } catch {
+            std.sys.IoError { .. } => fail unreachable(r.url)
+            _ => ?
+        }
+    }
+}
