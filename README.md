@@ -57,6 +57,12 @@ assets:
   build: node esbuild.config.js   # `serve` runs these two
   watch: node esbuild.config.js --watch
   touch: styles/refresh.css       # `serve` rewrites this after a change, for Tailwind
+
+atproto:                          # see "standard.site records"
+  did: did:plc:abc
+  collection: recipes
+  since: 2020-01-01               # leaves out older pages
+  icon: /icon.png                 # square, at least 256 pixels and at most 1 MB
 ```
 
 Any other setting is there for templates, as `site.name`.
@@ -111,10 +117,10 @@ A small part of Jinja:
 
 | Name | What it is |
 |---|---|
-| `page` | `title`, `url`, `date`, `description`, `image`, `tags`, `draft`, `collection`, `layout`, `content`, `webmentions` and its front matter |
+| `page` | `title`, `url`, `date`, `description`, `image`, `tags`, `draft`, `collection`, `layout`, `content`, `webmentions`, `atproto_uri` and its front matter |
 | `content` | the page's HTML, or that of the layout inside this one |
 | `seo` | the title, description and social tags for the `<head>` |
-| `site` | `bloodletter.yml`, plus `host` |
+| `site` | `bloodletter.yml`, plus `host` and `atproto_uri` |
 | `collections` | each collection's pages, newest first, without drafts |
 | `data` | the files in `_data`, by name |
 | `paginator` | on a page that lists: `items`, `page`, `total_pages`, `total`, `previous`, `next` |
@@ -149,6 +155,35 @@ Both need `curl`, and keep the saved file if they can't reach the network. Blood
 saved webmentions to pages as `page.webmentions`, with `total`, `replies`, `likes` and
 `reposts`. Contributions are ordinary data, with positions worked out ready to draw.
 
+## standard.site records
+
+[standard.site](https://standard.site) records tell Bluesky and other ATProto apps about a
+blog and its posts. With `atproto` in the settings, a build works out each record's address and
+writes `.well-known/site.standard.publication`. The layout needs to link to the records:
+
+```html
+{% if page.atproto_uri %}
+<link rel="site.standard.document" href="{{ page.atproto_uri }}">
+{% endif %}
+{% if page.atproto_uri or page.url == "/" %}
+<link rel="site.standard.publication" href="{{ site.atproto_uri }}">
+{% endif %}
+```
+
+A separate program publishes them:
+
+```sh
+blood build atproto.main -o bl-atproto
+./bl-atproto SITE --dry-run       # shows what would change
+./bl-atproto SITE                 # needs ATPROTO_APP_PASSWORD
+```
+
+- It needs `curl`. It only sends records that have changed, and keeps fields other tools add.
+- Drafts have no records. It never deletes a record, but lists those whose page is gone.
+- A record's address comes from the page's URL and date, so changing either makes a new record.
+- Run it in the same time zone as the build, for example with `TZ=UTC`, because dates without a
+  zone use the machine's.
+
 ## Good to know
 
 - `serve` builds into `SITE/output`. If a build fails, the page shows why and the last good
@@ -156,7 +191,7 @@ saved webmentions to pages as `page.webmentions`, with `total`, `replies`, `like
 - `serve` runs the commands in the site's `assets` settings, so only serve sites you trust.
 - Dates without a zone use the machine's time zone.
 - `python3 tools/compare.py WANT GOT` compares two builds.
-- `tools/build-linux.sh DIR` builds all three programs for Linux. It needs a clang wrapper with
+- `tools/build-linux.sh DIR` builds all four programs for Linux. It needs a clang wrapper with
   an Ubuntu 22.04 sysroot and `ld.lld`; see Blood's `docs/targets.md`.
 
 ## License

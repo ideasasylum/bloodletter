@@ -109,7 +109,7 @@ fn load_mentions(root: str) -> Vec<bloodletter.webmentions.Mention> needs { std.
 }
 
 /// A page's own content, before any layout.
-fn content_of(p: bloodletter.site.Page) -> str fails { bloodletter.md.Unsupported } {
+pub fn content_of(p: bloodletter.site.Page) -> str fails { bloodletter.md.Unsupported } {
     if p.path.ends_with(".html") { return p.body.trim_start() }
     try { bloodletter.md.render(p.body)? } catch {
         bloodletter.md.Unsupported { what } => fail bloodletter.md.Unsupported { what: "$what in ${p.path}" }
@@ -133,6 +133,7 @@ fn record_of(s: bloodletter.settings.Settings, p: bloodletter.site.Page, content
     r.set("content", .Text(content.clone()))
     let about: bloodletter.data.Value = if p.url.is_empty() { .Null } else { bloodletter.webmentions.about("${s.url}${p.url}", mentions, mut store)? }
     r.set("webmentions", about)
+    r.set("atproto_uri", bloodletter.data.text_or_null(bloodletter.atproto.document_uri(s, p)))
     r
 }
 
@@ -147,17 +148,13 @@ fn tags_of(shelf: Shelf) -> Vec<Tag> {
     let at: Map<str, u64> = Map.new()
     for i in 0..shelf.entries.len() {
         if shelf.entries[i].page.draft { continue }
-        for raw in shelf.entries[i].page.tags {
-            for part in raw.replace(";", ",").split(",") {
-                let name = part.trim().lower()
-                if name.is_empty() { continue }
-                let n = at.get(name) ?? out.len()
-                if n == out.len() {
-                    at.insert(name.clone(), n)
-                    out.push(Tag { name: name, entries: [] })
-                }
-                if out[n].entries.is_empty() || out[n].entries[out[n].entries.len() - 1] != i { out[n].entries.push(i) }
+        for name in shelf.entries[i].page.tag_names() {
+            let n = at.get(name) ?? out.len()
+            if n == out.len() {
+                at.insert(name.clone(), n)
+                out.push(Tag { name: name.clone(), entries: [] })
             }
+            if out[n].entries.is_empty() || out[n].entries[out[n].entries.len() - 1] != i { out[n].entries.push(i) }
         }
     }
     out
@@ -312,6 +309,7 @@ fn Output.share(mut o: Output, shelves: Vec<Shelf>, preview: bool) needs { std.s
     let site = o.settings.matter.record(mut o.run.store, bloodletter.data.Record.new())
     site.set("url", .Text(o.settings.url.clone()))
     site.set("host", .Text(o.settings.host.clone()))
+    site.set("atproto_uri", bloodletter.data.text_or_null(bloodletter.atproto.publication_uri(o.settings)))
     let data = load_data(o.root, mut o.run.store)?
     o.run.scope.push(("site", o.run.store.add(site)))
     o.run.scope.push(("collections", o.run.store.add(collections)))
@@ -397,6 +395,7 @@ pub fn run(root: str, out: str, now: bloodletter.dates.Moment, preview: bool) ->
         }
         write("$out/feed.xml", bloodletter.feeds.atom(o.settings, now, posts, contents)?)?
     }
+    if bloodletter.atproto.publication_uri(o.settings) is .Some(uri) { write("$out/.well-known/${bloodletter.atproto.PUBLICATION}", uri)? }
     write("$out/robots.txt", "Sitemap: ${o.settings.url}/sitemap.xml\n")?
     count
 }

@@ -1,0 +1,167 @@
+namespace atproto
+
+const SETTINGS: str = """
+title: Soup & Bread
+url: https://soup.example
+collections:
+  posts: {permalink: "/:year/:slug"}
+atproto: {did: "did:plc:soup", collection: posts, since: 2026-01-01, icon: /icon.png}
+"""
+
+/// An account on a pretend server, which lists one record at a time.
+struct Account {
+    collections: Vec<str>
+    keys: Vec<str>
+    records: Vec<std.json.Value>
+    sign_ins: u64
+    uploads: u64
+    writes: u64
+}
+
+fn ok(body: str) -> Reply { Reply { status: 200, body: body.clone() } }
+
+fn Account.list(a: Account, url: str) -> Reply {
+    let at: u64 = 0
+    let cursor = url.find("&cursor=") ?? url.len()
+    if cursor < url.len() { at = std.num.parse_u64(url[cursor + 8..]) ?? 0 }
+    while at < a.keys.len() && !url.contains("&collection=${a.collections[at]}&") { at += 1 }
+    if at >= a.keys.len() { return ok("{\"records\":[]}") }
+    ok("{\"cursor\":\"${at + 1}\",\"records\":[{\"uri\":\"at://did:plc:soup/${a.collections[at]}/${a.keys[at]}\",\"value\":${a.records[at].encode()}}]}")
+}
+
+fn Account.put(mut a: Account, body: std.json.Value) -> Reply {
+    a.writes += 1
+    let .Some(record) = body.get_view("record") else { return Reply { status: 400, body: "{}" } }
+    for i in 0..a.keys.len() {
+        if a.keys[i] == field(body, "rkey") {
+            a.records[i] = record.to_owned()
+            return ok("{}")
+        }
+    }
+    a.collections.push(field(body, "collection"))
+    a.keys.push(field(body, "rkey"))
+    a.records.push(record.to_owned())
+    ok("{}")
+}
+
+fn Account.answer(mut a: Account, r: Request) -> Reply {
+    if r.url == "https://plc.directory/did:plc:soup" { return ok("{\"service\":[{\"id\":\"#atproto_pds\",\"serviceEndpoint\":\"https://pds.example\"}]}") }
+    if r.url.contains("listRecords") { return a.list(r.url) }
+    let body = std.bytes.to_str(r.body) ?? ""
+    if r.url.ends_with("createSession") {
+        a.sign_ins += 1
+        if !body.contains("\"password\":\"good\"") { return Reply { status: 401, body: "{\"message\":\"Invalid password\"}" } }
+        return ok("{\"accessJwt\":\"token\"}")
+    }
+    if r.token != "token" { return Reply { status: 401, body: "{\"message\":\"No token\"}" } }
+    if r.url.ends_with("uploadBlob") {
+        a.uploads += 1
+        return ok("{\"blob\":{\"$$type\":\"blob\",\"mimeType\":\"${r.content_type}\",\"size\":${r.body.len()}}}")
+    }
+    a.put(std.json.Value.parse(body) ?? .Null)
+}
+
+layer Pretend(account: view std.sync.Shared<std.sync.Mutex<Account>>): Network {
+    fn send(r: Request) -> Reply fails { Problem } {
+        std.sync.Shared.with_mutex(account, { mut a => a.answer(r) })
+    }
+}
+
+fn write_site() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/site/src/_posts")?
+    std.sys.write_text("/site/bloodletter.yml", SETTINGS)?
+    std.sys.write_text("/site/src/icon.png", "png")?
+    std.sys.write_text("/site/src/_posts/2025-12-31-old.md", "---\ntitle: Old\n---\nOld\n")?
+    std.sys.write_text("/site/src/_posts/2026-01-01-leek.md", "---\ntitle: Leek's \"best\"\ntags: Soup, veg\ndescription: Leeks & cream\n---\nChop *finely*.\n")?
+    std.sys.write_text("/site/src/_posts/2026-02-01-miso.md", "---\ntitle: Miso\n---\nStir.\n")?
+    std.sys.write_text("/site/src/_posts/2026-03-01-secret.md", "---\ntitle: Secret\ndraft: true\n---\nShh\n")?
+}
+
+/// What the server refused, or nothing.
+fn attempt(password: str, dry_run: bool) -> str
+    needs { Network, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, yaml.Error, bloodletter.site.Problem, bloodletter.md.Unsupported }
+{
+    try {
+        let _ = sync("/site", password, dry_run)?
+        ""
+    } catch {
+        Problem { what } => what.clone()
+        _ => ?
+    }
+}
+
+fn empty_account() -> Account { Account { collections: [], keys: [], records: [], sign_ins: 0, uploads: 0, writes: 0 } }
+
+fn counts(account: view std.sync.Shared<std.sync.Mutex<Account>>) -> (u64, u64, u64) {
+    std.sync.Shared.with_mutex(account, { mut a => (a.sign_ins, a.uploads, a.writes) })
+}
+
+fn saved(account: view std.sync.Shared<std.sync.Mutex<Account>>, i: u64) -> std.json.Value {
+    std.sync.Shared.with_mutex(account, { mut a => a.records[i].clone() })
+}
+
+test "publishes what has changed and nothing else" {
+    let account = std.sync.Shared.new_mutex(empty_account())
+    defer { std.sync.Shared.release_mutex(move account) }
+    provide { Pretend(account), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        write_site()?
+        assert attempt("good", true)? == ""
+        assert counts(account) == (0, 0, 0)
+
+        assert attempt("good", false)? == ""
+        assert counts(account) == (1, 1, 3)
+        assert field(saved(account, 0), "name") == "Soup & Bread"
+        assert saved(account, 0).get_view("icon") is .Some(_)
+        let leek = saved(account, 2)
+        assert field(leek, "path") == "/2026/leek"
+        assert field(leek, "title") == "Leek’s “best”"
+        assert field(leek, "description") == "Leeks & cream"
+        assert field(leek, "textContent") == "Chop finely."
+        assert leek.get_view("tags") is .Some(tags) && tags.encode() == "[\"soup\",\"veg\"]"
+        assert field(saved(account, 1), "path") == "/2026/miso"
+        assert saved(account, 1).get_view("description") is .None
+
+        assert attempt("good", false)? == ""
+        assert counts(account) == (1, 1, 3)
+    }
+}
+
+test "an update keeps fields from other tools" {
+    let account = std.sync.Shared.new_mutex(empty_account())
+    defer { std.sync.Shared.release_mutex(move account) }
+    provide { Pretend(account), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        write_site()?
+        assert attempt("good", false)? == ""
+        let added = saved(account, 1).encode().replace("{\"$$type\"", "{\"bskyPostRef\":\"kept\",\"$$type\"")
+        let edited = std.json.Value.parse(added)?
+        std.sync.Shared.with_mutex(account, { mut a => a.records[1] = edited.clone() })
+        assert attempt("good", false)? == ""
+        assert counts(account) == (1, 1, 3)
+
+        std.sys.write_text("/site/src/_posts/2026-02-01-miso.md", "---\ntitle: Miso soup\n---\nStir.\n")?
+        assert attempt("good", false)? == ""
+        assert counts(account) == (2, 1, 4)
+        assert field(saved(account, 1), "title") == "Miso soup"
+        assert field(saved(account, 1), "bskyPostRef") == "kept"
+
+        std.sys.Fs.remove("/site/src/_posts/2026-02-01-miso.md")?
+        assert attempt("good", false)? == ""
+        assert counts(account) == (2, 1, 4)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/2026/miso has a record but is no longer on the site")
+    }
+}
+
+test "a refusal gives the server's reason" {
+    let account = std.sync.Shared.new_mutex(empty_account())
+    defer { std.sync.Shared.release_mutex(move account) }
+    provide { Pretend(account), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        write_site()?
+        assert attempt("bad", false)? == "signing in failed with status 401: Invalid password"
+        assert counts(account) == (1, 0, 0)
+    }
+}
+
+test "page text has no markup" {
+    assert plain_text("<h2 id=\"a\">Why &amp; how</h2>\n\n<p>One<br />two</p>\n<script>let x = 1</script>\n<ul>\n  <li>a &lt; b</li>\n</ul>\n") == "Why & how\n\nOne\ntwo\n\na < b"
+}

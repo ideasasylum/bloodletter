@@ -1,0 +1,356 @@
+/// Publishes a site's pages as standard.site records (https://standard.site) in
+/// its author's ATProto account. Records are created and updated, never deleted.
+namespace atproto
+
+/// The fields this program writes. Others in a saved record are kept, since
+/// other tools add their own, such as `bskyPostRef`.
+const PUBLICATION_FIELDS: [str; 5] = ["$$type", "url", "name", "description", "icon"]
+const DOCUMENT_FIELDS: [str; 8] = ["$$type", "site", "path", "title", "description", "publishedAt", "tags", "textContent"]
+
+const BLOCKS: [str; 13] = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre", "div", "figcaption", "tr"]
+
+struct Fields {
+    keys: Vec<str>
+    values: Vec<std.json.Value>
+}
+
+struct Change {
+    collection: str
+    key: str
+    /// The page's path, or the site's URL.
+    name: str
+    fields: Fields
+    is_new: bool
+    needs_icon: bool
+}
+
+/// A signed-in account.
+struct Session { server: str, did: str, token: str }
+
+/// An account's records in one collection, by key.
+struct Saved { keys: Vec<str>, records: Vec<std.json.Value> }
+
+fn problem(what: str) -> Problem { Problem { what: what.clone() } }
+
+fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+fn Fields.new() -> Fields { Fields { keys: [], values: [] } }
+
+fn Fields.add(mut f: Fields, key: str, move value: std.json.Value) {
+    f.keys.push(key.clone())
+    f.values.push(value)
+}
+
+fn Fields.json(f: Fields) -> std.json.Value {
+    .Object { keys: f.keys.clone().items, values: f.values.clone().items }
+}
+
+/// Whether a saved record already has exactly these fields, in any order.
+fn Fields.matches(f: Fields, saved: std.json.Value) -> bool {
+    if saved.len() != f.keys.len() { return false }
+    for i in 0..f.keys.len() {
+        let .Some(value) = saved.get_view(f.keys[i]) else { return false }
+        if value != f.values[i] { return false }
+    }
+    true
+}
+
+/// Adds the saved fields that this program doesn't write.
+fn Fields.keep_others(mut f: Fields, saved: std.json.Value, ours: [str]) {
+    if saved is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let mine = false
+            for name in ours { mine = mine || name == keys.get(i) }
+            if !mine { f.add(keys.get(i), values.get(i).clone()) }
+        }
+    }
+}
+
+fn Saved.find(s: Saved, key: str) -> Option<std.json.Value> {
+    for i in 0..s.keys.len() {
+        if s.keys[i] == key { return .Some(s.records[i].clone()) }
+    }
+    .None
+}
+
+/// The HTML without an element and what is inside it.
+fn without(source: str, tag: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < source.len() {
+        let open = source.find_from("<$tag", at) ?? break
+        out.push(source[at..open])
+        let close = source.find_from("</$tag>", open) ?? return out
+        at = close + tag.len() + 3
+    }
+    out.push(source[at..])
+    out
+}
+
+/// A page's words, with a blank line between blocks.
+fn plain_text(source: str) -> str {
+    let spaced = without(without(source, "script"), "style").replace("<br", "\n<br")
+    for tag in BLOCKS { spaced = spaced.replace("</$tag>", "</$tag>\n\n") }
+    let out = ""
+    let gap = false
+    for line in html.decode_entities(bloodletter.text.strip_tags(spaced)).lines() {
+        let words = line.trim()
+        if words.is_empty() {
+            gap = true
+            continue
+        }
+        if !out.is_empty() { out.push(if gap { "\n\n" } else { "\n" }) }
+        gap = false
+        out.push(words)
+    }
+    out
+}
+
+/// A title or description, which is Markdown, as plain text.
+fn plain(source: str) -> str fails { bloodletter.md.Unsupported } {
+    bloodletter.text.squish(plain_text(bloodletter.md.render(source)?))
+}
+
+fn document(site_uri: str, p: bloodletter.site.Page) -> Fields needs { std.sys.Clock } fails { std.sys.IoError, bloodletter.md.Unsupported } {
+    let f = Fields.new()
+    f.add("$$type", text(bloodletter.atproto.DOCUMENT))
+    f.add("site", text(site_uri))
+    f.add("path", text(bloodletter.text.encode_url(p.url)))
+    f.add("title", text(plain(p.title)?))
+    if p.description is .Some(d) { f.add("description", text(plain(d)?)) }
+    f.add("publishedAt", text(p.date.xmlschema()?))
+    let tags = p.tag_names()
+    if !tags.is_empty() {
+        let items: Vec<std.json.Value> = []
+        for tag in tags { items.push(text(tag)) }
+        f.add("tags", .List { items: items.items })
+    }
+    f.add("textContent", text(plain_text(bloodletter.build.content_of(p)?)))
+    f
+}
+
+fn publication(s: bloodletter.settings.Settings) -> Fields fails { bloodletter.md.Unsupported } {
+    let f = Fields.new()
+    f.add("$$type", text(bloodletter.atproto.PUBLICATION))
+    f.add("url", text(s.url))
+    f.add("name", text(plain(s.title)?))
+    if !s.description.is_empty() { f.add("description", text(plain(s.description)?)) }
+    f
+}
+
+/// The JSON in a reply, or the server's reason for refusing.
+fn read_reply(r: Reply, doing: str) -> std.json.Value fails { Problem } {
+    let body = try { std.json.Value.parse(r.body)? } catch { std.json.Bad { .. } => fail problem("$doing failed with status ${r.status}") }
+    if r.status == 200 { return body }
+    let reason = if body.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }
+    fail problem("$doing failed with status ${r.status}: $reason")
+}
+
+fn get(url: str, doing: str) -> std.json.Value needs { Network } fails { Problem } {
+    read_reply(Network.send(Request { url: url.clone(), content_type: "", body: [], token: "" })?, doing)?
+}
+
+fn post(url: str, content_type: str, move body: Vec<u8>, token: str, doing: str) -> std.json.Value needs { Network } fails { Problem } {
+    read_reply(Network.send(Request { url: url.clone(), content_type: content_type.clone(), body: body, token: token.clone() })?, doing)?
+}
+
+fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+/// The server that holds the account.
+fn find_server(did: str) -> str needs { Network } fails { Problem } {
+    let identity = get("https://plc.directory/$did", "looking up $did")?
+    if identity.get_view("service") is .Some(services) {
+        for i in 0..services.len() {
+            if services.at_view(i) is .Some(s) {
+                if field(s, "id") == "#atproto_pds" { return field(s, "serviceEndpoint") }
+            }
+        }
+    }
+    fail problem("$did has no server")
+}
+
+fn load_saved(server: str, did: str, collection: str) -> Saved needs { Network } fails { Problem } {
+    let out = Saved { keys: [], records: [] }
+    let cursor = ""
+    while true {
+        let url = "$server/xrpc/com.atproto.repo.listRecords?repo=$did&collection=$collection&limit=100"
+        if !cursor.is_empty() {
+            url.push("&cursor=")
+            std.enc.push_percent(mut url, cursor, .Component)
+        }
+        let page = get(url, "listing $collection")?
+        let .Some(records) = page.get_view("records") else { break }
+        for i in 0..records.len() {
+            if records.at_view(i) is .Some(r) {
+                let uri = field(r, "uri")
+                let from = uri.rfind("/") ?? continue
+                if r.get_view("value") is .Some(value) {
+                    out.keys.push(uri[from + 1..].clone())
+                    out.records.push(value.to_owned())
+                }
+            }
+        }
+        cursor = field(page, "cursor")
+        if cursor.is_empty() || records.len() == 0 { break }
+    }
+    out
+}
+
+/// The icon's file, if the site has one.
+fn read_icon(root: str, s: bloodletter.settings.Settings) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.atproto.icon.is_empty() { return [] }
+    std.sys.Fs.read("$root/src${s.atproto.icon}")?
+}
+
+/// The saved icon if it is the same size as the file, which is all a record says about it.
+fn current_icon(saved: Option<std.json.Value>, icon: Vec<u8>) -> Option<std.json.Value> {
+    let record = saved?
+    let found = record.get_view("icon")?
+    let size = found.get_view("size")?
+    if size.as_u64() == .Some(icon.len()) { .Some(found.to_owned()) } else { .None }
+}
+
+/// What has to be sent to bring the account up to date.
+fn changes(s: bloodletter.settings.Settings, pages: Vec<bloodletter.site.Page>, icon: Vec<u8>, publications: Saved, documents: Saved) -> Vec<Change>
+    needs { std.sys.Clock }
+    fails { std.sys.IoError, bloodletter.md.Unsupported }
+{
+    let out: Vec<Change> = []
+    let site_uri = bloodletter.atproto.publication_uri(s) ?? return out
+    let site_key = bloodletter.atproto.publication_key(s)
+    let saved_site = publications.find(site_key)
+    let f = publication(s)?
+    let kept = current_icon(saved_site, icon)
+    if kept is .Some(blob) { f.add("icon", blob.clone()) }
+    if saved_site is .Some(old) { f.keep_others(old, PUBLICATION_FIELDS) }
+    let needs_icon = !icon.is_empty() && kept is .None
+    let site_is_current = if saved_site is .Some(old) { f.matches(old) } else { false }
+    if needs_icon || !site_is_current {
+        out.push(Change { collection: bloodletter.atproto.PUBLICATION, key: site_key, name: s.url.clone(), fields: f, is_new: saved_site is .None, needs_icon: needs_icon })
+    }
+    for p in pages {
+        let .Some(key) = bloodletter.atproto.document_key(s, p) else { continue }
+        let saved = documents.find(key)
+        let d = document(site_uri, p)?
+        if saved is .Some(old) {
+            d.keep_others(old, DOCUMENT_FIELDS)
+            if d.matches(old) { continue }
+        }
+        out.push(Change { collection: bloodletter.atproto.DOCUMENT, key: key, name: p.url.clone(), fields: d, is_new: saved is .None, needs_icon: false })
+    }
+    out
+}
+
+/// The paths of this site's saved records whose pages are gone.
+fn leftovers(s: bloodletter.settings.Settings, pages: Vec<bloodletter.site.Page>, documents: Saved) -> Vec<str> {
+    let current: Set<str> = Set.new()
+    for p in pages {
+        if bloodletter.atproto.document_key(s, p) is .Some(key) { current.insert(key) }
+    }
+    let site_uri = bloodletter.atproto.publication_uri(s) ?? ""
+    let out: Vec<str> = []
+    for i in 0..documents.keys.len() {
+        if field(documents.records[i], "site") == site_uri && !current.contains(documents.keys[i]) { out.push(field(documents.records[i], "path")) }
+    }
+    out
+}
+
+fn sign_in(server: str, did: str, password: str) -> Session needs { Network } fails { Problem } {
+    let f = Fields.new()
+    f.add("identifier", text(did))
+    f.add("password", text(password))
+    let session = post("$server/xrpc/com.atproto.server.createSession", "application/json", std.bytes.of_str(f.json().encode()), "", "signing in")?
+    Session { server: server.clone(), did: did.clone(), token: field(session, "accessJwt") }
+}
+
+fn icon_type(path: str) -> str {
+    if path.ends_with(".png") { "image/png" } else if path.ends_with(".webp") { "image/webp" } else { "image/jpeg" }
+}
+
+fn send(s: Session, icon_path: str, icon: Vec<u8>, c: Change) needs { Network } fails { Problem } {
+    let fields = Fields { keys: c.fields.keys.clone(), values: c.fields.values.clone() }
+    if c.needs_icon {
+        let uploaded = post("${s.server}/xrpc/com.atproto.repo.uploadBlob", icon_type(icon_path), icon.clone(), s.token, "uploading $icon_path")?
+        let .Some(blob) = uploaded.get_view("blob") else { fail problem("uploading $icon_path gave no image back") }
+        fields.add("icon", blob.to_owned())
+    }
+    let f = Fields.new()
+    f.add("repo", text(s.did))
+    f.add("collection", text(c.collection))
+    f.add("rkey", text(c.key))
+    f.add("record", fields.json())
+    let _ = post("${s.server}/xrpc/com.atproto.repo.putRecord", "application/json", std.bytes.of_str(f.json().encode()), s.token, "publishing ${c.name}")?
+}
+
+/// A change and its record, with only the start of the page's text.
+fn Change.describe(c: Change, icon_path: str) -> str {
+    let shown = Fields.new()
+    for i in 0..c.fields.keys.len() {
+        let words = c.fields.values[i].as_str() ?? ""
+        if c.fields.keys[i] == "textContent" && words.len() > 100 {
+            shown.add("textContent", text("${words[0..words.floor_char_boundary(100)]}… (${words.len()} bytes)"))
+        } else {
+            shown.add(c.fields.keys[i], c.fields.values[i].clone())
+        }
+    }
+    if c.needs_icon { shown.add("icon", text("upload $icon_path")) }
+    "${if c.is_new { "create" } else { "update" }} ${c.collection}/${c.key}\n${std.json.format_pretty(shown.json().encode()) ?? ""}\n"
+}
+
+fn sync(root: str, password: str, dry_run: bool) -> u8
+    needs { Network, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { Problem, std.sys.IoError, std.Malformed, yaml.Error, bloodletter.site.Problem, bloodletter.md.Unsupported }
+{
+    let s = bloodletter.settings.load(root)?
+    let did = s.atproto.did.clone()
+    if did.is_empty() { fail problem("bloodletter.yml has no atproto settings") }
+    let pages: Vec<bloodletter.site.Page> = []
+    for group in bloodletter.site.load(s, root, bloodletter.dates.in_local(std.sys.Clock.wall())?)? {
+        if group.name == s.atproto.collection { pages = group.pages.clone() }
+    }
+    let icon = read_icon(root, s)?
+    let server = find_server(did)?
+    let documents = load_saved(server, did, bloodletter.atproto.DOCUMENT)?
+    let todo = changes(s, pages, icon, load_saved(server, did, bloodletter.atproto.PUBLICATION)?, documents)?
+    for path in leftovers(s, pages, documents) { std.sys.Stdio.eprintln("bl-atproto: $path has a record but is no longer on the site") }
+    if dry_run {
+        for c in todo { std.sys.Stdio.write_out(c.describe(s.atproto.icon))? }
+        std.sys.Stdio.write_out("${todo.len()} records to publish\n")?
+        return 0
+    }
+    if !todo.is_empty() {
+        let session = sign_in(server, did, password)?
+        for c in todo { send(session, s.atproto.icon, icon, c)? }
+    }
+    std.sys.Stdio.write_out("published ${todo.len()} records\n")?
+    0
+}
+
+fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bl-atproto: $message")
+    1
+}
+
+pub fn main() -> u8 needs { Network, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let dry_run = args.len() == 2 && args[1] == "--dry-run"
+    if args.len() != 1 && !dry_run {
+        std.sys.Stdio.eprintln("usage: bl-atproto SITE [--dry-run]")
+        return 2
+    }
+    let password = std.os.env("ATPROTO_APP_PASSWORD") ?? ""
+    if password.is_empty() && !dry_run {
+        std.sys.Stdio.eprintln("bl-atproto: ATPROTO_APP_PASSWORD is not set; nothing was published")
+        return 0
+    }
+    try { sync(args[0], password, dry_run)? } catch {
+        Problem { what } => report(what)
+        std.sys.IoError { path, .. } => report("cannot read or write $path")
+        std.Malformed { .. } => report("a file or date is malformed")
+        yaml.Error { msg, line, .. } => report("bloodletter.yml line $line: $msg")
+        bloodletter.site.Problem { what } => report(what)
+        bloodletter.md.Unsupported { what } => report("$what is not supported")
+    }
+}

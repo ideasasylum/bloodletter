@@ -23,6 +23,18 @@ pub struct Settings {
     pub feed_limit: u64
     pub generator_url: str
     pub assets: Assets
+    pub atproto: Atproto
+}
+
+/// Where a collection's pages are also published as standard.site records.
+pub struct Atproto {
+    /// The account's `did:plc:` identifier, or empty for no records.
+    pub did: str
+    pub collection: str
+    /// The first day whose pages have records, as `YYYY-MM-DD`, or empty for all of them.
+    pub since: str
+    /// The path of a square image in `src`, or empty.
+    pub icon: str
 }
 
 pub struct Assets {
@@ -37,6 +49,21 @@ pub struct Assets {
 }
 
 const FILE: str = "bloodletter.yml"
+
+fn problem(what: str) -> bloodletter.site.Problem { bloodletter.site.Problem { what: what.clone() } }
+
+fn read_atproto(m: bloodletter.front.Matter) -> Atproto fails { bloodletter.site.Problem } {
+    let a = Atproto {
+        did: m.at(["atproto", "did"]) ?? "", collection: m.at(["atproto", "collection"]) ?? "",
+        since: m.at(["atproto", "since"]) ?? "", icon: m.at(["atproto", "icon"]) ?? "",
+    }
+    if !m.has("atproto") { return a }
+    if !a.did.starts_with("did:plc:") { fail problem("atproto in $FILE needs a did that starts with did:plc:") }
+    if !m.keys(["collections"]).contains(a.collection) { fail problem("atproto in $FILE needs a collection from the ones in the same file") }
+    if !a.since.is_empty() && (try std.time.parse_date(a.since)) is .Err(_) { fail problem("atproto's since in $FILE is not a date such as 2020-01-31") }
+    if !a.icon.is_empty() && !a.icon.starts_with("/") { fail problem("atproto's icon in $FILE must start with /") }
+    a
+}
 
 pub fn load(root: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, yaml.Error, bloodletter.site.Problem } {
     let m = bloodletter.front.read(std.sys.Fs.read_text("$root/$FILE")?)?
@@ -62,6 +89,16 @@ pub fn load(root: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError,
             manifest: m.at(["assets", "manifest"]) ?? "", url: m.at(["assets", "url"]) ?? "/",
             build: m.at(["assets", "build"]) ?? "", watch: m.at(["assets", "watch"]) ?? "", touch: m.at(["assets", "touch"]) ?? "",
         },
+        atproto: read_atproto(m)?,
         matter: m,
+    }
+}
+
+test "atproto settings are checked" {
+    let good = "collections: {posts: }\natproto: {did: 'did:plc:abc', collection: posts, since: 2020-01-31}\n"
+    assert read_atproto(bloodletter.front.read(good)?)?.since == "2020-01-31"
+    assert read_atproto(bloodletter.front.read("url: x\n")?)?.did == ""
+    for bad in [good.replace("did:plc:abc", "abc"), good.replace("collection: posts", "collection: post"), good.replace("01-31", "01-32")] {
+        assert (try read_atproto(bloodletter.front.read(bad)?)) is .Err(_)
     }
 }

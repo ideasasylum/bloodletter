@@ -28,6 +28,18 @@ pub struct Page {
     pub body: str
 }
 
+/// The tags in lower case, without the commas or semicolons between them.
+pub fn Page.tag_names(p: Page) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in p.tags {
+        for part in raw.replace(";", ",").split(",") {
+            let name = part.trim().lower()
+            if !name.is_empty() { out.push(name) }
+        }
+    }
+    out
+}
+
 pub struct Group {
     pub name: str
     /// Newest first.
